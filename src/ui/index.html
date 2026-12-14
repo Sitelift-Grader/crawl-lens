@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crawl Lens</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <form id="scan-form" class="url-bar">
+        <input id="url-input" type="text" placeholder="http://localhost:3000 of https://example.com" autocomplete="off">
+        <button id="scan-btn" type="submit">Scan</button>
+      </form>
+      <div class="meta-pills">
+        <span id="status-pill" class="pill pill-neutral">HTTP -</span>
+        <span id="ttfb-pill" class="pill pill-neutral">- ms</span>
+      </div>
+      <div class="traffic">
+        <span id="count-critical" class="badge badge-critical">0 kritiek</span>
+        <span id="count-warning" class="badge badge-warning">0 waarschuwing</span>
+        <span id="count-pass" class="badge badge-pass">0 ok</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab">Overzicht</button>
+      <button class="tab" data-tab="ai-bots" role="tab">AI-bots</button>
+      <button class="tab" data-tab="schema" role="tab">Schema</button>
+      <button class="tab" data-tab="assets" role="tab">Assets</button>
+    </nav>
+
+    <main id="content" class="content"></main>
+  </div>
+  <script type="module" src="./app.ts"></script>
+</body>
+</html>

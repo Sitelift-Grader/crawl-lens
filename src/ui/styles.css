@@ -1,0 +1,194 @@
+:root {
+  --bg-1: var(--color-background-primary, #ffffff);
+  --bg-2: var(--color-background-secondary, #f8fafc);
+  --bg-3: var(--color-background-tertiary, #f1f5f9);
+  --text-1: var(--color-text-primary, #0f172a);
+  --text-2: var(--color-text-secondary, #475569);
+  --border-1: var(--color-border-primary, #e2e8f0);
+  --danger-bg: var(--color-background-danger, #fef2f2);
+  --danger-fg: var(--color-text-danger, #b91c1c);
+  --warning-bg: var(--color-background-warning, #fffbeb);
+  --warning-fg: var(--color-text-warning, #b45309);
+  --success-bg: var(--color-background-success, #f0fdf4);
+  --success-fg: var(--color-text-success, #15803d);
+  --info-fg: var(--color-text-info, #0369a1);
+  --font: var(--font-sans, system-ui, -apple-system, sans-serif);
+}
+
+[data-theme="dark"] {
+  --bg-1: var(--color-background-primary, #0f172a);
+  --bg-2: var(--color-background-secondary, #1e293b);
+  --bg-3: var(--color-background-tertiary, #334155);
+  --text-1: var(--color-text-primary, #f8fafc);
+  --text-2: var(--color-text-secondary, #94a3b8);
+  --border-1: var(--color-border-primary, #334155);
+  --danger-bg: var(--color-background-danger, #450a0a);
+  --danger-fg: var(--color-text-danger, #fca5a5);
+  --warning-bg: var(--color-background-warning, #451a03);
+  --warning-fg: var(--color-text-warning, #fcd34d);
+  --success-bg: var(--color-background-success, #052e16);
+  --success-fg: var(--color-text-success, #86efac);
+  --info-fg: var(--color-text-info, #38bdf8);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-1);
+  color: var(--text-1);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border-1);
+}
+
+.url-bar {
+  display: flex;
+  flex: 1 1 220px;
+  gap: 6px;
+}
+
+.url-bar input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-1);
+  border-radius: 6px;
+  background: var(--bg-1);
+  color: var(--text-1);
+  font: inherit;
+}
+
+.url-bar button,
+.btn {
+  padding: 6px 10px;
+  border: 1px solid var(--border-1);
+  border-radius: 6px;
+  background: var(--bg-3);
+  color: var(--text-1);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.url-bar button:hover,
+.btn:hover {
+  opacity: 0.9;
+}
+
+.meta-pills,
+.traffic {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pill,
+.badge {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border-1);
+}
+
+.pill-neutral { background: var(--bg-1); color: var(--text-2); }
+.badge-critical { background: var(--danger-bg); color: var(--danger-fg); border-color: transparent; }
+.badge-warning { background: var(--warning-bg); color: var(--warning-fg); border-color: transparent; }
+.badge-pass { background: var(--success-bg); color: var(--success-fg); border-color: transparent; }
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--border-1);
+  background: var(--bg-2);
+}
+
+.tab {
+  padding: 6px 10px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab.active {
+  color: var(--text-1);
+  border-bottom-color: var(--info-fg);
+}
+
+.content {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.card {
+  border: 1px solid var(--border-1);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-title {
+  font-weight: 600;
+}
+
+.card-detail {
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.card-actions {
+  margin-top: 4px;
+  display: flex;
+  gap: 6px;
+}
+
+.empty-state {
+  padding: 16px;
+  border: 1px dashed var(--border-1);
+  border-radius: 8px;
+  text-align: center;
+  color: var(--text-2);
+}
+
+.quick-urls {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
