@@ -71,7 +71,7 @@ server.registerTool(
         .describe("De URL om te scannen (bijv. http://localhost:3000 of https://example.com)."),
     },
     _meta: {
-      ui: { resourceUri: APP_URI },
+      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
       "com.google.antigravity/ui": {
         entrypoints: [{ type: "aux_pane", title: "Crawl Lens" }],
       },
@@ -96,7 +96,7 @@ server.registerTool(
       url: z.string().describe("De URL om te controleren voor AI-crawlers."),
     },
     _meta: {
-      ui: { resourceUri: APP_URI },
+      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
     },
   },
   async ({ url }) => {
@@ -118,7 +118,7 @@ server.registerTool(
       url: z.string().describe("De URL waarvan de JSON-LD structured data gevalideerd wordt."),
     },
     _meta: {
-      ui: { resourceUri: APP_URI },
+      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
     },
   },
   async ({ url }) => {
@@ -140,7 +140,7 @@ server.registerTool(
       url: z.string().describe("De URL waarvan afbeeldingen en scripts gecontroleerd worden."),
     },
     _meta: {
-      ui: { resourceUri: APP_URI },
+      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
     },
   },
   async ({ url }) => {

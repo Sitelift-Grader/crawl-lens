@@ -9,10 +9,10 @@
 <body>
   <div id="app" class="shell">
     <header class="topbar">
-      <form id="scan-form" class="url-bar">
-        <input id="url-input" type="text" placeholder="http://localhost:3000 of https://example.com" autocomplete="off">
-        <button id="scan-btn" type="submit">Scan</button>
-      </form>
+      <div class="url-bar">
+        <input id="url-input" type="text" placeholder="http://localhost:3000 of https://rijcoach.com" autocomplete="off">
+        <button id="scan-btn" type="button">Scan</button>
+      </div>
       <div class="meta-pills">
         <span id="status-pill" class="pill pill-neutral">HTTP -</span>
         <span id="ttfb-pill" class="pill pill-neutral">- ms</span>
@@ -25,10 +25,10 @@
     </header>
 
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="overview" role="tab">Overzicht</button>
-      <button class="tab" data-tab="ai-bots" role="tab">AI-bots</button>
-      <button class="tab" data-tab="schema" role="tab">Schema</button>
-      <button class="tab" data-tab="assets" role="tab">Assets</button>
+      <button class="tab active" type="button" data-tab="overview" role="tab">Overzicht</button>
+      <button class="tab" type="button" data-tab="ai-bots" role="tab">AI-bots</button>
+      <button class="tab" type="button" data-tab="schema" role="tab">Schema</button>
+      <button class="tab" type="button" data-tab="assets" role="tab">Assets</button>
     </nav>
 
     <main id="content" class="content"></main>
