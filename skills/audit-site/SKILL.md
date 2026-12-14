@@ -1,19 +1,20 @@
 ---
 name: audit-site
-description: Audit a localhost or live URL for technical SEO, SSR rendering, AI-crawler access (GEO), JSON-LD structured data, and asset health using Crawl Lens.
+description: Audit a localhost or live URL for technical SEO, SSR rendering, AI-crawler access (GEO), /llms.txt, JSON-LD structured data, and asset health using Crawl Lens.
 ---
 
-# /audit-site
+# Crawl Lens Site Audit
 
-Use this skill when the user runs `/audit-site <url>` or asks to audit a webpage (e.g. `http://localhost:3000` or `https://example.com`).
+When the user asks to audit a website, `localhost` dev server, or URL for SEO, GEO, AI-bot access, `/llms.txt`, JSON-LD, or SSR rendering:
 
-## Workflow
+1. **Run all 4 Crawl Lens MCP tools in parallel** for the target URL:
+   - `scan_page` (SEO metadata, canonical, `noindex`, TTFB, SSR vs client-only SPA)
+   - `check_ai_bots` (`/robots.txt`, `/llms.txt`, and `OAI-SearchBot`, `PerplexityBot`, `Claude-SearchBot`, `ChatGPT-User`, `GPTBot`, `ClaudeBot`, `Google-Extended`, `Googlebot`)
+   - `validate_schema` (JSON-LD `@context`, `@type`, `@graph`, required & recommended fields)
+   - `check_assets` (broken assets, oversized images/scripts, missing `alt`/`width`/`height`, render-blocking `<head>` scripts)
+   - If no URL is provided, call `scan_page` without arguments to open the interactive Crawl Lens UI.
 
-1. Determine the target URL from the user's message (default to `http://localhost:3000` if they say "localhost" without a port).
-2. Run all 4 Crawl Lens MCP tools **in parallel** on the target URL:
-   - `scan_page`
-   - `check_ai_bots`
-   - `validate_schema`
-   - `check_assets`
-3. Present a concise summary grouped by **Kritieke fouten**, **Waarschuwingen**, and **Geslaagd**.
-4. For every critical issue or actionable warning, offer to fix it directly in the workspace source code.
+2. **Summarize results clearly**:
+   - Report the 0-100 score per category and overall health.
+   - Group findings into **Critical Issues**, **Warnings**, and **Passed**.
+   - If auditing `localhost` or a site matching the active workspace, immediately offer concrete code fixes for every critical issue and warning.

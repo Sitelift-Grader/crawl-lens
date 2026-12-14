@@ -1,25 +1,61 @@
-import { fetchWithTrace, normalizeUrl } from "../lib/http.js";
+import { fetchWithTrace } from "../lib/http.js";
 import { evaluateRobots, parseRobotsTxt } from "../lib/robots.js";
 import {
   Finding,
   SummaryCounts,
+  clampScore,
   formatFindingsText,
   summarizeFindings,
 } from "../lib/types.js";
 
+export type BotRole = "ai-search" | "ai-user" | "ai-training" | "search-engine";
+export type BotVerdict =
+  | "allowed"
+  | "robots-blocked"
+  | "waf-blocked"
+  | "http-error"
+  | "unreachable";
+
 export interface BotProbeResult {
   bot: string;
+  role: BotRole;
   userAgent: string;
   robotsAllowed: boolean;
-  robotsMatchedRule: string | null;
+  matchedAgent: string | null;
+  robotsRule: string | null;
   httpStatus: number;
   ttfbMs: number;
   wafBlocked: boolean;
+  verdict: BotVerdict;
   error?: string;
+}
+
+export interface LlmsTxtQuality {
+  hasH1: boolean;
+  hasBlockquote: boolean;
+  sectionCount: number;
+  linkCount: number;
+  charCount: number;
+  issues: string[];
+}
+
+export interface GeoScoreBreakdown {
+  aiSearchAccess: number;
+  llmsTxtQuality: number;
+  robotsHygiene: number;
+  wafAndLatency: number;
+}
+
+export interface GeoScore {
+  score: number;
+  grade: "A" | "B" | "C" | "D" | "F";
+  breakdown: GeoScoreBreakdown;
 }
 
 export interface CheckAiBotsResult {
   tool: "check_ai_bots";
+  score: number;
+  geoScore: GeoScore;
   url: string;
   origin: string;
   robotsTxt: {
@@ -29,65 +65,140 @@ export interface CheckAiBotsResult {
   };
   llmsTxt: {
     found: boolean;
-    valid: boolean;
     status: number;
+    valid: boolean;
+    bytes: number;
     preview: string;
+    quality: LlmsTxtQuality;
   };
   bots: BotProbeResult[];
   summary: SummaryCounts;
   findings: Finding[];
 }
 
-const AI_BOTS: Array<{ name: string; userAgent: string }> = [
+const AI_BOTS: Array<{ bot: string; role: BotRole; userAgent: string }> = [
   {
-    name: "GPTBot",
-    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)",
+    bot: "OAI-SearchBot",
+    role: "ai-search",
+    userAgent: "OAI-SearchBot/1.0 (+https://openai.com/searchbot)",
   },
   {
-    name: "OAI-SearchBot",
-    userAgent: "OAI-SearchBot/1.0; +https://openai.com/searchbot",
-  },
-  {
-    name: "ClaudeBot",
-    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
-  },
-  {
-    name: "PerplexityBot",
+    bot: "PerplexityBot",
+    role: "ai-search",
     userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)",
   },
   {
-    name: "Googlebot",
+    bot: "Claude-SearchBot",
+    role: "ai-search",
+    userAgent: "Claude-SearchBot/1.0 (+https://www.anthropic.com/claudebot)",
+  },
+  {
+    bot: "ChatGPT-User",
+    role: "ai-user",
+    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot",
+  },
+  {
+    bot: "GPTBot",
+    role: "ai-training",
+    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.1; +https://openai.com/gptbot",
+  },
+  {
+    bot: "ClaudeBot",
+    role: "ai-training",
+    userAgent: "ClaudeBot/1.0 (+https://www.anthropic.com/claudebot)",
+  },
+  {
+    bot: "Google-Extended",
+    role: "ai-training",
+    userAgent: "Google-Extended",
+  },
+  {
+    bot: "Googlebot",
+    role: "search-engine",
     userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
   },
 ];
 
-export async function runCheckAiBots(rawUrl: string): Promise<{
+function analyzeLlmsTxt(body: string): LlmsTxtQuality {
+  const trimmed = body.trim();
+  const hasH1 = /^#\s+\S+/m.test(trimmed);
+  const hasBlockquote = /^>\s+\S+/m.test(trimmed);
+  const sectionCount = (trimmed.match(/^##\s+\S+/gm) ?? []).length;
+  const linkCount = (trimmed.match(/\[[^\]]+\]\(https?:\/\/[^)]+\)/g) ?? []).length;
+  const charCount = trimmed.length;
+  const issues: string[] = [];
+
+  if (charCount < 100) issues.push("too-thin (<100 chars)");
+  if (!hasH1) issues.push("missing-#-H1-title");
+  if (!hasBlockquote) issues.push("missing->-blockquote-summary");
+  if (sectionCount === 0) issues.push("missing-##-sections");
+  if (linkCount === 0) issues.push("no-markdown-links");
+  if (charCount > 20 * 1024) issues.push("large-file (>20KB, consider /llms-full.txt)");
+
+  return { hasH1, hasBlockquote, sectionCount, linkCount, charCount, issues };
+}
+
+function gradeFromScore(score: number): "A" | "B" | "C" | "D" | "F" {
+  if (score >= 90) return "A";
+  if (score >= 75) return "B";
+  if (score >= 60) return "C";
+  if (score >= 40) return "D";
+  return "F";
+}
+
+export async function runCheckAiBots(
+  rawUrl: string,
+  opts?: { timeoutMs?: number }
+): Promise<{
   text: string;
   structuredContent: CheckAiBotsResult;
 }> {
-  let parsed: URL;
+  const timeoutMs = opts?.timeoutMs ?? 4000;
+  const baseTrace = await fetchWithTrace(rawUrl, {
+    timeoutMs,
+    method: "HEAD",
+    skipBody: true,
+  });
+
+  const findings: Finding[] = [];
+  let origin = rawUrl;
+  let pathWithQuery = "/";
+
   try {
-    parsed = new URL(normalizeUrl(rawUrl));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Ongeldige URL.";
-    const findings: Finding[] = [
-      {
-        id: "invalid-url",
-        severity: "critical",
-        category: "ai-bots",
-        title: "Ongeldige URL",
-        detail: msg,
-      },
-    ];
-    const summary = summarizeFindings(findings);
+    const u = new URL(baseTrace.finalUrl);
+    origin = u.origin;
+    pathWithQuery = `${u.pathname}${u.search}`;
+  } catch {
+    findings.push({
+      id: "invalid-url",
+      severity: "critical",
+      category: "ai-bots",
+      title: "Invalid URL",
+      detail: `Could not parse "${rawUrl}" as an http(s) URL.`,
+    });
+    const summary = summarizeFindings(findings, { fatal: true });
+    const geoScore: GeoScore = {
+      score: 0,
+      grade: "F",
+      breakdown: { aiSearchAccess: 0, llmsTxtQuality: 0, robotsHygiene: 0, wafAndLatency: 0 },
+    };
     return {
-      text: formatFindingsText(`AI-bot check mislukt voor ${rawUrl}`, findings, summary),
+      text: formatFindingsText(`AI-Bot & GEO Check failed for ${rawUrl}`, findings, summary),
       structuredContent: {
         tool: "check_ai_bots",
+        score: 0,
+        geoScore,
         url: rawUrl,
-        origin: rawUrl,
+        origin,
         robotsTxt: { found: false, status: 0, sitemaps: [] },
-        llmsTxt: { found: false, valid: false, status: 0, preview: "" },
+        llmsTxt: {
+          found: false,
+          status: 0,
+          valid: false,
+          bytes: 0,
+          preview: "",
+          quality: { hasH1: false, hasBlockquote: false, sectionCount: 0, linkCount: 0, charCount: 0, issues: [] },
+        },
         bots: [],
         summary,
         findings,
@@ -95,161 +206,311 @@ export async function runCheckAiBots(rawUrl: string): Promise<{
     };
   }
 
-  const origin = parsed.origin;
-  const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+  if (baseTrace.error) {
+    findings.push({
+      id: "unreachable",
+      severity: "critical",
+      category: "ai-bots",
+      title: `Host unreachable (${baseTrace.error.code})`,
+      detail: baseTrace.error.message,
+      fixHint: `Verify that ${origin} is running and reachable.`,
+    });
+    const summary = summarizeFindings(findings, { fatal: true });
+    const geoScore: GeoScore = {
+      score: 0,
+      grade: "F",
+      breakdown: { aiSearchAccess: 0, llmsTxtQuality: 0, robotsHygiene: 0, wafAndLatency: 0 },
+    };
+    return {
+      text: formatFindingsText(`AI-Bot & GEO Check failed for ${rawUrl}`, findings, summary),
+      structuredContent: {
+        tool: "check_ai_bots",
+        score: 0,
+        geoScore,
+        url: rawUrl,
+        origin,
+        robotsTxt: { found: false, status: 0, sitemaps: [] },
+        llmsTxt: {
+          found: false,
+          status: 0,
+          valid: false,
+          bytes: 0,
+          preview: "",
+          quality: { hasH1: false, hasBlockquote: false, sectionCount: 0, linkCount: 0, charCount: 0, issues: [] },
+        },
+        bots: [],
+        summary,
+        findings,
+      },
+    };
+  }
 
   const [robotsTrace, llmsTrace, ...botTraces] = await Promise.all([
-    fetchWithTrace(`${origin}/robots.txt`, { timeoutMs: 4000, maxBodyBytes: 256 * 1024 }),
-    fetchWithTrace(`${origin}/llms.txt`, { timeoutMs: 4000, maxBodyBytes: 256 * 1024 }),
-    ...AI_BOTS.map((bot) =>
-      fetchWithTrace(parsed.toString(), {
-        timeoutMs: 4000,
+    fetchWithTrace(`${origin}/robots.txt`, { timeoutMs, maxBodyBytes: 512 * 1024 }),
+    fetchWithTrace(`${origin}/llms.txt`, { timeoutMs, maxBodyBytes: 256 * 1024 }),
+    ...AI_BOTS.map((b) =>
+      fetchWithTrace(baseTrace.finalUrl, {
+        timeoutMs,
+        method: "HEAD",
         skipBody: true,
-        headers: { "user-agent": bot.userAgent },
+        headers: { "user-agent": b.userAgent },
       })
     ),
   ]);
 
-  const findings: Finding[] = [];
+  const robotsFound = robotsTrace.status === 200 && !robotsTrace.error;
+  const robotsBody = robotsFound ? robotsTrace.body : "";
+  const parsedRobots = robotsFound ? parseRobotsTxt(robotsBody) : { groups: [], sitemaps: [] };
 
-  const robotsFound = robotsTrace.ok && robotsTrace.status === 200;
-  const robotsContent = robotsFound ? robotsTrace.body : "";
-  const parsedRobots = robotsFound ? parseRobotsTxt(robotsContent) : { groups: [], sitemaps: [] };
-
-  if (!robotsFound) {
+  if (robotsTrace.status >= 500) {
     findings.push({
-      id: "missing-robots-txt",
+      id: "robots-5xx",
+      severity: "critical",
+      category: "ai-bots",
+      title: `/robots.txt returned HTTP ${robotsTrace.status}`,
+      detail: "Crawlers treat 5xx on robots.txt as a temporary full-site block.",
+      fixHint: "Ensure /robots.txt returns HTTP 200 or 404, never 5xx.",
+    });
+  } else if (!robotsFound) {
+    findings.push({
+      id: "missing-robots",
       severity: "warning",
       category: "ai-bots",
-      title: "Geen /robots.txt gevonden",
-      detail: `HTTP ${robotsTrace.status || 0} op ${origin}/robots.txt.`,
-      fixHint: "Voeg een /robots.txt toe met duidelijke regels voor zoekmachines en AI-crawlers.",
+      title: "No /robots.txt found",
+      detail: `GET ${origin}/robots.txt returned HTTP ${robotsTrace.status}.`,
+      fixHint: "Add a /robots.txt with explicit rules and a Sitemap: directive.",
     });
   } else {
     findings.push({
-      id: "robots-txt-ok",
+      id: "robots-ok",
       severity: "pass",
       category: "ai-bots",
-      title: "/robots.txt aanwezig",
-      detail: `${parsedRobots.sitemaps.length} sitemap(s) gevonden.`,
+      title: "/robots.txt found",
+      detail:
+        parsedRobots.sitemaps.length > 0
+          ? `Sitemaps: ${parsedRobots.sitemaps.join(", ")}`
+          : "No Sitemap: directive found in robots.txt.",
     });
   }
 
-  // llms.txt check (must be 200 and NOT an HTML fallback page)
+  // /llms.txt check
+  const llmsFound = llmsTrace.status === 200 && !llmsTrace.error;
   const llmsContentType = (llmsTrace.headers["content-type"] ?? "").toLowerCase();
-  const llmsBodyTrimmed = llmsTrace.body.trim();
-  const looksLikeHtml =
+  const llmsLooksLikeHtml =
     llmsContentType.includes("text/html") ||
-    /^<!doctype\s+html/i.test(llmsBodyTrimmed) ||
-    /^<html/i.test(llmsBodyTrimmed);
-  const llmsFound = llmsTrace.status === 200;
-  const llmsValid = llmsFound && !looksLikeHtml && llmsBodyTrimmed.length > 0;
+    /^\s*<!doctype\s+html/i.test(llmsTrace.body) ||
+    /^\s*<html/i.test(llmsTrace.body);
+  const llmsValid = llmsFound && !llmsLooksLikeHtml && llmsTrace.body.trim().length > 0;
+  const llmsQuality = llmsValid
+    ? analyzeLlmsTxt(llmsTrace.body)
+    : { hasH1: false, hasBlockquote: false, sectionCount: 0, linkCount: 0, charCount: 0, issues: [] };
 
-  if (!llmsValid) {
+  if (!llmsFound) {
     findings.push({
       id: "missing-llms-txt",
       severity: "warning",
       category: "ai-bots",
-      title: "Geen geldig /llms.txt bestand",
-      detail: llmsFound
-        ? "/llms.txt gaf HTML terug (waarschijnlijk een SPA fallback) in plaats van platte tekst/Markdown."
-        : `HTTP ${llmsTrace.status || 0} op ${origin}/llms.txt.`,
-      fixHint: "Voeg een /llms.txt (Markdown) toe in public/ om AI-agents te helpen je site te begrijpen.",
+      title: "No /llms.txt found",
+      detail: `GET ${origin}/llms.txt returned HTTP ${llmsTrace.status}.`,
+      fixHint: "Add /llms.txt (llmstxt.org) with an # H1 title, > summary, and ## sections.",
+    });
+  } else if (llmsLooksLikeHtml) {
+    findings.push({
+      id: "llms-txt-html-fallback",
+      severity: "warning",
+      category: "ai-bots",
+      title: "/llms.txt returns HTML (SPA fallback)",
+      detail: "The server returned text/html instead of plain-text/Markdown.",
+      fixHint: "Serve /llms.txt as a static text/markdown file.",
+    });
+  } else if (llmsQuality.issues.length > 0) {
+    findings.push({
+      id: "llms-txt-quality",
+      severity: "warning",
+      category: "ai-bots",
+      title: `/llms.txt found (${llmsTrace.bodyBytes} B) with quality hints`,
+      detail: `Issues: ${llmsQuality.issues.join(", ")}.`,
+      fixHint: "Include # Title, > blockquote summary, ## section headings, and [label](url) links.",
     });
   } else {
     findings.push({
       id: "llms-txt-ok",
       severity: "pass",
       category: "ai-bots",
-      title: "/llms.txt aanwezig",
-      detail: `${llmsBodyTrimmed.length} tekens beschikbaar voor AI-agents.`,
+      title: `/llms.txt valid (${llmsTrace.bodyBytes} B)`,
+      detail: `${llmsQuality.sectionCount} sections, ${llmsQuality.linkCount} links.`,
     });
   }
 
-  const bots: BotProbeResult[] = AI_BOTS.map((bot, idx) => {
+  // Bot matrix
+  const bots: BotProbeResult[] = AI_BOTS.map((botDef, idx) => {
     const trace = botTraces[idx];
     const evalRes = robotsFound
-      ? evaluateRobots(robotsContent, bot.name, pathWithQuery)
+      ? evaluateRobots(robotsBody, botDef.userAgent, pathWithQuery)
       : { allowed: true, matchedAgent: null, matchedRule: null };
 
-    const wafBlocked = trace.status === 403 || trace.status === 429;
-    const ruleLabel = evalRes.matchedRule
-      ? `${evalRes.matchedRule.type}: ${evalRes.matchedRule.pattern}`
-      : null;
+    const challengeRedirect = trace.redirectChain.some((r) =>
+      /cdn-cgi\/challenge|captcha/i.test(r.url)
+    );
+    const cfMitigated = Boolean(trace.headers["cf-mitigated"]);
+    const wafBlocked =
+      trace.status === 403 || trace.status === 429 || cfMitigated || challengeRedirect;
 
-    if (!evalRes.allowed) {
-      findings.push({
-        id: `robots-block-${bot.name.toLowerCase()}`,
-        severity: "critical",
-        category: "ai-bots",
-        title: `${bot.name} geblokkeerd in robots.txt`,
-        detail: `Regel '${ruleLabel}' blokkeert ${pathWithQuery}.`,
-        fixHint: `Sta ${bot.name} toe in /robots.txt als je zichtbaar wilt zijn in AI-zoekmachines.`,
-      });
-    }
-
-    if (wafBlocked) {
-      findings.push({
-        id: `waf-block-${bot.name.toLowerCase()}`,
-        severity: "critical",
-        category: "ai-bots",
-        title: `WAF/Firewall blokkeert ${bot.name} (HTTP ${trace.status})`,
-        detail: `Live HTTP-verzoek met User-Agent ${bot.name} kreeg HTTP ${trace.status}.`,
-        fixHint: `Controleer Cloudflare Bot Fight Mode of WAF-regels en whitelist ${bot.name}.`,
-      });
-    } else if (trace.error) {
-      findings.push({
-        id: `probe-err-${bot.name.toLowerCase()}`,
-        severity: "warning",
-        category: "ai-bots",
-        title: `${bot.name} probe mislukt (${trace.error.code})`,
-        detail: trace.error.message,
-      });
-    } else if (evalRes.allowed && trace.status >= 200 && trace.status < 400) {
-      findings.push({
-        id: `bot-ok-${bot.name.toLowerCase()}`,
-        severity: "pass",
-        category: "ai-bots",
-        title: `${bot.name} toegestaan (HTTP ${trace.status})`,
-        detail: `Zowel robots.txt als live HTTP-probe (${trace.ttfbMs} ms) zijn groen.`,
-      });
-    }
+    let verdict: BotVerdict = "allowed";
+    if (trace.error) verdict = "unreachable";
+    else if (!evalRes.allowed) verdict = "robots-blocked";
+    else if (wafBlocked) verdict = "waf-blocked";
+    else if (trace.status >= 400 || trace.status === 0) verdict = "http-error";
 
     return {
-      bot: bot.name,
-      userAgent: bot.userAgent,
+      bot: botDef.bot,
+      role: botDef.role,
+      userAgent: botDef.userAgent,
       robotsAllowed: evalRes.allowed,
-      robotsMatchedRule: ruleLabel,
+      matchedAgent: evalRes.matchedAgent,
+      robotsRule: evalRes.matchedRule
+        ? `${evalRes.matchedRule.type}: ${evalRes.matchedRule.pattern}`
+        : null,
       httpStatus: trace.status,
       ttfbMs: trace.ttfbMs,
       wafBlocked,
+      verdict,
       error: trace.error?.message,
     };
   });
 
-  const summary = summarizeFindings(findings);
-  const structuredContent: CheckAiBotsResult = {
-    tool: "check_ai_bots",
-    url: parsed.toString(),
-    origin,
-    robotsTxt: {
-      found: robotsFound,
-      status: robotsTrace.status,
-      sitemaps: parsedRobots.sitemaps,
+  for (const b of bots) {
+    const isCriticalRole = b.role === "ai-search" || b.role === "ai-user" || b.role === "search-engine";
+    if (b.verdict === "robots-blocked") {
+      findings.push({
+        id: `robots-blocked-${b.bot.toLowerCase()}`,
+        severity: isCriticalRole ? "critical" : "warning",
+        category: "ai-bots",
+        title: `${b.bot} (${b.role}) blocked in robots.txt`,
+        detail: `Matched ${b.matchedAgent ?? "*"} (${b.robotsRule ?? "Disallow"}).`,
+        fixHint: isCriticalRole
+          ? `Allow ${b.bot} in /robots.txt so your site appears in AI search & citations.`
+          : `Blocking ${b.bot} opts out of AI training (intentional if desired).`,
+      });
+    } else if (b.verdict === "waf-blocked") {
+      findings.push({
+        id: `waf-blocked-${b.bot.toLowerCase()}`,
+        severity: isCriticalRole ? "critical" : "warning",
+        category: "ai-bots",
+        title: `${b.bot} (${b.role}) blocked by WAF/CDN (HTTP ${b.httpStatus})`,
+        detail: `User-Agent "${b.bot}" received HTTP ${b.httpStatus} or a challenge.`,
+        fixHint: `Allowlist ${b.bot} in your Cloudflare/WAF bot rules.`,
+      });
+    } else if (b.verdict === "unreachable" || b.verdict === "http-error") {
+      findings.push({
+        id: `bot-error-${b.bot.toLowerCase()}`,
+        severity: "warning",
+        category: "ai-bots",
+        title: `${b.bot} (${b.role}) returned HTTP ${b.httpStatus || "error"}`,
+        detail: b.error ?? `HTTP ${b.httpStatus}`,
+      });
+    }
+  }
+
+  const allCriticalAllowed = bots
+    .filter((b) => b.role === "ai-search" || b.role === "ai-user" || b.role === "search-engine")
+    .every((b) => b.verdict === "allowed");
+
+  if (allCriticalAllowed) {
+    findings.push({
+      id: "ai-bots-ok",
+      severity: "pass",
+      category: "ai-bots",
+      title: "All AI search & user bots allowed",
+      detail: "OAI-SearchBot, PerplexityBot, Claude-SearchBot, ChatGPT-User, and Googlebot can crawl.",
+    });
+  }
+
+  // Deterministic 0-100 GEO score
+  const searchBots = bots.filter((b) => b.role === "ai-search" || b.role === "ai-user");
+  const allowedSearchCount = searchBots.filter((b) => b.verdict === "allowed").length;
+  const aiSearchAccess = Math.round((allowedSearchCount / searchBots.length) * 45);
+
+  let llmsTxtQualityScore = 0;
+  if (llmsValid) {
+    llmsTxtQualityScore = 10;
+    if (llmsQuality.hasH1) llmsTxtQualityScore += 4;
+    if (llmsQuality.hasBlockquote) llmsTxtQualityScore += 4;
+    if (llmsQuality.sectionCount > 0) llmsTxtQualityScore += 4;
+    if (llmsQuality.linkCount > 0) llmsTxtQualityScore += 3;
+  }
+
+  let robotsHygiene = 0;
+  if (robotsFound) {
+    robotsHygiene += 12;
+    if (parsedRobots.sitemaps.length > 0) robotsHygiene += 8;
+  }
+
+  const anyWaf = bots.some((b) => b.wafBlocked);
+  const avgTtfb =
+    bots.reduce((acc, b) => acc + (b.ttfbMs || 0), 0) / Math.max(1, bots.length);
+  const wafAndLatency = (anyWaf ? 0 : 6) + (avgTtfb < 1000 ? 4 : 0);
+
+  const geoTotal = clampScore(
+    aiSearchAccess + llmsTxtQualityScore + robotsHygiene + wafAndLatency
+  );
+  const geoScore: GeoScore = {
+    score: geoTotal,
+    grade: gradeFromScore(geoTotal),
+    breakdown: {
+      aiSearchAccess,
+      llmsTxtQuality: llmsTxtQualityScore,
+      robotsHygiene,
+      wafAndLatency,
     },
-    llmsTxt: {
-      found: llmsFound,
-      valid: llmsValid,
-      status: llmsTrace.status,
-      preview: llmsValid ? llmsBodyTrimmed.slice(0, 300) : "",
-    },
-    bots,
-    summary,
-    findings,
   };
 
+  const summary = summarizeFindings(findings);
+  summary.score = geoTotal;
+
+  const matrixLines = [
+    "",
+    "Bot | Role | robots.txt | HTTP | TTFB | Verdict",
+    "--- | --- | --- | --- | --- | ---",
+    ...bots.map(
+      (b) =>
+        `${b.bot} | ${b.role} | ${b.robotsAllowed ? "allow" : "block"} | ${b.httpStatus} | ${b.ttfbMs}ms | ${b.verdict}`
+    ),
+  ];
+
+  const text = [
+    formatFindingsText(
+      `AI-Bot & GEO Check: ${origin} (GEO ${geoScore.score}/100, Grade ${geoScore.grade})`,
+      findings,
+      summary
+    ),
+    ...matrixLines,
+  ].join("\n");
+
   return {
-    text: formatFindingsText(`AI-bot & GEO check voor ${origin}`, findings, summary),
-    structuredContent,
+    text,
+    structuredContent: {
+      tool: "check_ai_bots",
+      score: geoScore.score,
+      geoScore,
+      url: rawUrl,
+      origin,
+      robotsTxt: {
+        found: robotsFound,
+        status: robotsTrace.status,
+        sitemaps: parsedRobots.sitemaps,
+      },
+      llmsTxt: {
+        found: llmsFound,
+        status: llmsTrace.status,
+        valid: llmsValid,
+        bytes: llmsTrace.bodyBytes,
+        preview: llmsTrace.body.slice(0, 300),
+        quality: llmsQuality,
+      },
+      bots,
+      summary,
+      findings,
+    },
   };
 }

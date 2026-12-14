@@ -15,9 +15,23 @@ export interface SummaryCounts {
   critical: number;
   warning: number;
   pass: number;
+  score: number;
 }
 
-export function summarizeFindings(findings: Finding[]): SummaryCounts {
+export interface ScoreOptions {
+  fatal?: boolean;
+  cap?: number;
+}
+
+export function clampScore(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+export function summarizeFindings(
+  findings: Finding[],
+  options?: ScoreOptions
+): SummaryCounts {
   let critical = 0;
   let warning = 0;
   let pass = 0;
@@ -26,7 +40,21 @@ export function summarizeFindings(findings: Finding[]): SummaryCounts {
     else if (f.severity === "warning") warning++;
     else pass++;
   }
-  return { critical, warning, pass };
+
+  let score = options?.fatal ? 0 : clampScore(100 - critical * 20 - warning * 7);
+  if (options?.cap !== undefined) {
+    score = Math.min(score, clampScore(options.cap));
+  }
+
+  return { critical, warning, pass, score };
+}
+
+// Strip ANSI escape sequences and C0/DEL control characters for safe CLI output.
+// eslint-disable-next-line no-control-regex
+const ANSI_AND_CTRL_RE = /\x1B\[[0-?]*[ -/]*[@-~]|[\x00-\x1F\x7F]/g;
+
+export function sanitizeText(input: string): string {
+  return input.replace(ANSI_AND_CTRL_RE, " ").replace(/\s+/g, " ").trim();
 }
 
 export function formatFindingsText(
@@ -35,24 +63,24 @@ export function formatFindingsText(
   summary: SummaryCounts
 ): string {
   const lines: string[] = [
-    header,
-    `Samenvatting: ${summary.critical} kritiek | ${summary.warning} waarschuwing(en) | ${summary.pass} geslaagd`,
+    sanitizeText(header),
+    `Score: ${summary.score}/100 | Summary: ${summary.critical} critical | ${summary.warning} warning(s) | ${summary.pass} passed`,
     "",
   ];
 
   const order: Severity[] = ["critical", "warning", "pass"];
   const labels: Record<Severity, string> = {
-    critical: "[KRITIEK]",
-    warning: "[WAARSCHUWING]",
+    critical: "[CRITICAL]",
+    warning: "[WARNING]",
     pass: "[OK]",
   };
 
   for (const sev of order) {
     const group = findings.filter((f) => f.severity === sev);
     for (const item of group) {
-      lines.push(`${labels[sev]} ${item.title}: ${item.detail}`);
+      lines.push(`${labels[sev]} ${sanitizeText(item.title)}: ${sanitizeText(item.detail)}`);
       if (item.fixHint && sev !== "pass") {
-        lines.push(`  -> Fix: ${item.fixHint}`);
+        lines.push(`  -> Fix: ${sanitizeText(item.fixHint)}`);
       }
     }
   }

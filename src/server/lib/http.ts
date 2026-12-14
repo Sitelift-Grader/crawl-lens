@@ -39,30 +39,64 @@ export interface FetchTraceOptions {
   method?: "GET" | "HEAD";
   headers?: Record<string, string>;
   skipBody?: boolean;
+  countBytesOnly?: boolean;
 }
 
 const DEFAULT_UA =
-  "CrawlLens/0.1 (+https://github.com/Sitelift-Grader/crawl-lens)";
+  "CrawlLens/0.2 (+https://github.com/Sitelift-Grader/crawl-lens)";
+
+function isLoopbackOrPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0") {
+    return true;
+  }
+  if (/^127\.\d+\.\d+\.\d+$/.test(h)) return true;
+  if (/^10\.\d+\.\d+\.\d+$/.test(h)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(h)) return true;
+  return false;
+}
+
+function isBlockedMetadataOrLinkLocal(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "metadata.google.internal" || h === "metadata.goog" || h === "fd00:ec2::254") {
+    return true;
+  }
+  if (/^169\.254\.\d+\.\d+$/.test(h)) return true;
+  if (h.startsWith("fe80:")) return true;
+  return false;
+}
+
+export function assertSafeUrl(raw: string, initialWasLocal?: boolean): URL {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Only http:// and https:// are supported (got ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URLs with embedded credentials are not allowed.");
+  }
+  if (isBlockedMetadataOrLinkLocal(parsed.hostname)) {
+    throw new Error(`Blocked link-local or metadata host: ${parsed.hostname}`);
+  }
+  if (initialWasLocal === false && isLoopbackOrPrivateHost(parsed.hostname)) {
+    throw new Error(`Redirect from public URL to private/loopback host is blocked: ${parsed.hostname}`);
+  }
+  return parsed;
+}
 
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) {
-    throw new Error("URL mag niet leeg zijn.");
+    throw new Error("URL cannot be empty.");
   }
 
   let candidate = trimmed;
   if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(candidate)) {
-    const isLocal =
-      candidate.startsWith("localhost") ||
-      candidate.startsWith("127.0.0.1") ||
-      candidate.startsWith("[::1]");
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(candidate);
     candidate = `${isLocal ? "http" : "https"}://${candidate}`;
   }
 
-  const parsed = new URL(candidate);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Alleen http:// en https:// worden ondersteund (kreeg ${parsed.protocol}).`);
-  }
+  const parsed = assertSafeUrl(candidate);
   return parsed.toString();
 }
 
@@ -130,13 +164,17 @@ export async function fetchWithTrace(
   const maxBodyBytes = opts.maxBodyBytes ?? 2 * 1024 * 1024;
   const method = opts.method ?? "GET";
   const skipBody = opts.skipBody ?? method === "HEAD";
+  const countBytesOnly = opts.countBytesOnly ?? false;
+  const initialWasLocal = isLoopbackOrPrivateHost(new URL(currentUrl).hostname);
 
   const redirectChain: RedirectHop[] = [];
   const start = performance.now();
+  const deadline = start + timeoutMs;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    const remainingMs = Math.max(1, Math.round(deadline - performance.now()));
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
 
     try {
       const res = await fetch(currentUrl, {
@@ -182,7 +220,30 @@ export async function fetchWithTrace(
           };
         }
 
-        const nextUrl = new URL(headers["location"], currentUrl).toString();
+        let nextUrl: string;
+        try {
+          nextUrl = assertSafeUrl(
+            new URL(headers["location"], currentUrl).toString(),
+            initialWasLocal
+          ).toString();
+        } catch (err) {
+          return {
+            ok: false,
+            requestedUrl: rawUrl,
+            finalUrl: currentUrl,
+            status: res.status,
+            headers,
+            redirectChain,
+            ttfbMs,
+            body: "",
+            bodyBytes: 0,
+            truncated: false,
+            error: {
+              code: "invalid_url",
+              message: err instanceof Error ? err.message : "Blocked redirect target.",
+            },
+          };
+        }
         redirectChain.push({
           url: currentUrl,
           status: res.status,
@@ -229,19 +290,24 @@ export async function fetchWithTrace(
           await reader.cancel().catch(() => {});
           break;
         }
-        chunks.push(value);
+        if (!countBytesOnly) {
+          chunks.push(value);
+        }
         totalBytes += value.byteLength;
       }
 
       clearTimeout(timer);
 
-      const merged = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.byteLength;
+      let body = "";
+      if (!countBytesOnly) {
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        body = new TextDecoder("utf-8", { fatal: false }).decode(merged);
       }
-      const body = new TextDecoder("utf-8", { fatal: false }).decode(merged);
 
       return {
         ok: res.status >= 200 && res.status < 400,

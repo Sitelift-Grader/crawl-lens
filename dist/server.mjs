@@ -67749,21 +67749,54 @@ var undici = __toESM(require_undici(), 1);
 var import_whatwg_mimetype = __toESM(require_mime_type(), 1);
 
 // src/server/lib/http.ts
-var DEFAULT_UA = "CrawlLens/0.1 (+https://github.com/Sitelift-Grader/crawl-lens)";
+var DEFAULT_UA = "CrawlLens/0.2 (+https://github.com/Sitelift-Grader/crawl-lens)";
+function isLoopbackOrPrivateHost(hostname2) {
+  const h = hostname2.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0") {
+    return true;
+  }
+  if (/^127\.\d+\.\d+\.\d+$/.test(h)) return true;
+  if (/^10\.\d+\.\d+\.\d+$/.test(h)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(h)) return true;
+  return false;
+}
+function isBlockedMetadataOrLinkLocal(hostname2) {
+  const h = hostname2.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "metadata.google.internal" || h === "metadata.goog" || h === "fd00:ec2::254") {
+    return true;
+  }
+  if (/^169\.254\.\d+\.\d+$/.test(h)) return true;
+  if (h.startsWith("fe80:")) return true;
+  return false;
+}
+function assertSafeUrl(raw, initialWasLocal) {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Only http:// and https:// are supported (got ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URLs with embedded credentials are not allowed.");
+  }
+  if (isBlockedMetadataOrLinkLocal(parsed.hostname)) {
+    throw new Error(`Blocked link-local or metadata host: ${parsed.hostname}`);
+  }
+  if (initialWasLocal === false && isLoopbackOrPrivateHost(parsed.hostname)) {
+    throw new Error(`Redirect from public URL to private/loopback host is blocked: ${parsed.hostname}`);
+  }
+  return parsed;
+}
 function normalizeUrl(input) {
   const trimmed = input.trim();
   if (!trimmed) {
-    throw new Error("URL mag niet leeg zijn.");
+    throw new Error("URL cannot be empty.");
   }
   let candidate = trimmed;
   if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(candidate)) {
-    const isLocal = candidate.startsWith("localhost") || candidate.startsWith("127.0.0.1") || candidate.startsWith("[::1]");
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(candidate);
     candidate = `${isLocal ? "http" : "https"}://${candidate}`;
   }
-  const parsed = new URL(candidate);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Alleen http:// en https:// worden ondersteund (kreeg ${parsed.protocol}).`);
-  }
+  const parsed = assertSafeUrl(candidate);
   return parsed.toString();
 }
 function classifyError(err) {
@@ -67811,11 +67844,15 @@ async function fetchWithTrace(rawUrl, opts = {}) {
   const maxBodyBytes = opts.maxBodyBytes ?? 2 * 1024 * 1024;
   const method = opts.method ?? "GET";
   const skipBody = opts.skipBody ?? method === "HEAD";
+  const countBytesOnly = opts.countBytesOnly ?? false;
+  const initialWasLocal = isLoopbackOrPrivateHost(new URL(currentUrl).hostname);
   const redirectChain = [];
   const start = performance.now();
+  const deadline = start + timeoutMs;
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    const remainingMs = Math.max(1, Math.round(deadline - performance.now()));
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
     try {
       const res = await fetch(currentUrl, {
         method,
@@ -67855,7 +67892,30 @@ async function fetchWithTrace(rawUrl, opts = {}) {
             }
           };
         }
-        const nextUrl = new URL(headers["location"], currentUrl).toString();
+        let nextUrl;
+        try {
+          nextUrl = assertSafeUrl(
+            new URL(headers["location"], currentUrl).toString(),
+            initialWasLocal
+          ).toString();
+        } catch (err) {
+          return {
+            ok: false,
+            requestedUrl: rawUrl,
+            finalUrl: currentUrl,
+            status: res.status,
+            headers,
+            redirectChain,
+            ttfbMs,
+            body: "",
+            bodyBytes: 0,
+            truncated: false,
+            error: {
+              code: "invalid_url",
+              message: err instanceof Error ? err.message : "Blocked redirect target."
+            }
+          };
+        }
         redirectChain.push({
           url: currentUrl,
           status: res.status,
@@ -67900,17 +67960,22 @@ async function fetchWithTrace(rawUrl, opts = {}) {
           });
           break;
         }
-        chunks.push(value);
+        if (!countBytesOnly) {
+          chunks.push(value);
+        }
         totalBytes += value.byteLength;
       }
       clearTimeout(timer);
-      const merged = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.byteLength;
+      let body = "";
+      if (!countBytesOnly) {
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        body = new TextDecoder("utf-8", { fatal: false }).decode(merged);
       }
-      const body = new TextDecoder("utf-8", { fatal: false }).decode(merged);
       return {
         ok: res.status >= 200 && res.status < 400,
         requestedUrl: rawUrl,
@@ -67959,7 +68024,11 @@ async function fetchWithTrace(rawUrl, opts = {}) {
 }
 
 // src/server/lib/types.ts
-function summarizeFindings(findings) {
+function clampScore(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+function summarizeFindings(findings, options) {
   let critical = 0;
   let warning = 0;
   let pass = 0;
@@ -67968,26 +68037,34 @@ function summarizeFindings(findings) {
     else if (f.severity === "warning") warning++;
     else pass++;
   }
-  return { critical, warning, pass };
+  let score = options?.fatal ? 0 : clampScore(100 - critical * 20 - warning * 7);
+  if (options?.cap !== void 0) {
+    score = Math.min(score, clampScore(options.cap));
+  }
+  return { critical, warning, pass, score };
+}
+var ANSI_AND_CTRL_RE = /\x1B\[[0-?]*[ -/]*[@-~]|[\x00-\x1F\x7F]/g;
+function sanitizeText(input) {
+  return input.replace(ANSI_AND_CTRL_RE, " ").replace(/\s+/g, " ").trim();
 }
 function formatFindingsText(header, findings, summary) {
   const lines = [
-    header,
-    `Samenvatting: ${summary.critical} kritiek | ${summary.warning} waarschuwing(en) | ${summary.pass} geslaagd`,
+    sanitizeText(header),
+    `Score: ${summary.score}/100 | Summary: ${summary.critical} critical | ${summary.warning} warning(s) | ${summary.pass} passed`,
     ""
   ];
   const order = ["critical", "warning", "pass"];
   const labels = {
-    critical: "[KRITIEK]",
-    warning: "[WAARSCHUWING]",
+    critical: "[CRITICAL]",
+    warning: "[WARNING]",
     pass: "[OK]"
   };
   for (const sev of order) {
     const group = findings.filter((f) => f.severity === sev);
     for (const item of group) {
-      lines.push(`${labels[sev]} ${item.title}: ${item.detail}`);
+      lines.push(`${labels[sev]} ${sanitizeText(item.title)}: ${sanitizeText(item.detail)}`);
       if (item.fixHint && sev !== "pass") {
-        lines.push(`  -> Fix: ${item.fixHint}`);
+        lines.push(`  -> Fix: ${sanitizeText(item.fixHint)}`);
       }
     }
   }
@@ -67998,15 +68075,17 @@ function formatFindingsText(header, findings, summary) {
 var SPA_ROOT_SELECTORS = [
   "#root",
   "#__next",
+  "#__nuxt",
   "#app",
   "#svelte",
   "[data-reactroot]"
 ];
-async function runScanPage(rawUrl) {
+async function runScanPage(rawUrl, opts) {
   if (!rawUrl || !rawUrl.trim()) {
     const emptyResult = {
       tool: "scan_page",
       mode: "empty",
+      score: 0,
       url: "",
       finalUrl: "",
       status: 0,
@@ -68018,6 +68097,7 @@ async function runScanPage(rawUrl) {
         canonical: "",
         robots: "",
         xRobotsTag: "",
+        viewport: "",
         h1Count: 0,
         h1Texts: [],
         lang: "",
@@ -68031,16 +68111,16 @@ async function runScanPage(rawUrl) {
         emptySpaRoots: [],
         suspectedClientOnlySpa: false
       },
-      summary: { critical: 0, warning: 0, pass: 0 },
+      summary: { critical: 0, warning: 0, pass: 0, score: 0 },
       findings: []
     };
     return {
-      text: "Crawl Lens is klaar. Geef een URL op (bijv. http://localhost:3000 of https://example.com) om te scannen.",
+      text: "Crawl Lens is ready. Provide a URL (e.g. http://localhost:3000 or https://example.com) to scan.",
       structuredContent: emptyResult
     };
   }
   const trace = await fetchWithTrace(rawUrl, {
-    timeoutMs: 8e3,
+    timeoutMs: opts?.timeoutMs ?? 8e3,
     maxBodyBytes: 2 * 1024 * 1024
   });
   const findings = [];
@@ -68049,13 +68129,14 @@ async function runScanPage(rawUrl) {
       id: "http-error",
       severity: "critical",
       category: "overview",
-      title: `Verbindingsfout (${trace.error.code})`,
+      title: `Connection error (${trace.error.code})`,
       detail: trace.error.message,
-      fixHint: `Controleer of ${trace.finalUrl} bereikbaar is en zonder TLS- of timeout-fouten reageert.`
+      fixHint: `Verify that ${trace.finalUrl} is reachable and responds without TLS or timeout errors.`
     });
-    const summary2 = summarizeFindings(findings);
+    const summary2 = summarizeFindings(findings, { fatal: true });
     const structuredContent2 = {
       tool: "scan_page",
+      score: summary2.score,
       url: rawUrl,
       finalUrl: trace.finalUrl,
       status: trace.status,
@@ -68067,6 +68148,7 @@ async function runScanPage(rawUrl) {
         canonical: "",
         robots: "",
         xRobotsTag: "",
+        viewport: "",
         h1Count: 0,
         h1Texts: [],
         lang: "",
@@ -68084,26 +68166,27 @@ async function runScanPage(rawUrl) {
       findings
     };
     return {
-      text: formatFindingsText(`Scan mislukt voor ${rawUrl}`, findings, summary2),
+      text: formatFindingsText(`Scan failed for ${rawUrl}`, findings, summary2),
       structuredContent: structuredContent2
     };
   }
-  if (trace.status >= 400 || trace.status === 0) {
+  const isFatalHttp = trace.status >= 400 || trace.status === 0;
+  if (isFatalHttp) {
     findings.push({
       id: "http-status",
       severity: "critical",
       category: "overview",
-      title: `HTTP-status ${trace.status}`,
-      detail: `De pagina gaf status ${trace.status} terug (${trace.finalUrl}).`,
-      fixHint: "Zorg dat de route HTTP 200 teruggeeft voor zoekmachines en AI-crawlers."
+      title: `HTTP status ${trace.status}`,
+      detail: `The page returned HTTP ${trace.status} (${trace.finalUrl}).`,
+      fixHint: "Ensure the route returns HTTP 200 for search engines and AI crawlers."
     });
   } else {
     findings.push({
       id: "http-status",
       severity: "pass",
       category: "overview",
-      title: `HTTP-status ${trace.status}`,
-      detail: `Pagina bereikbaar op ${trace.finalUrl}.`
+      title: `HTTP status ${trace.status}`,
+      detail: `Page reachable at ${trace.finalUrl}.`
     });
   }
   if (trace.redirectChain.length >= 2) {
@@ -68111,9 +68194,9 @@ async function runScanPage(rawUrl) {
       id: "redirect-chain",
       severity: "warning",
       category: "overview",
-      title: `Lange redirect-keten (${trace.redirectChain.length} hops)`,
+      title: `Long redirect chain (${trace.redirectChain.length} hops)`,
       detail: trace.redirectChain.map((r) => `${r.status} ${r.url}`).join(" -> "),
-      fixHint: "Verkort de redirect-keten naar maximaal 1 directe 301/308 redirect."
+      fixHint: "Shorten the redirect chain to at most 1 direct 301/308 redirect."
     });
   }
   if (trace.ttfbMs > 1500) {
@@ -68121,67 +68204,119 @@ async function runScanPage(rawUrl) {
       id: "ttfb",
       severity: "critical",
       category: "overview",
-      title: `Trage TTFB (${trace.ttfbMs} ms)`,
-      detail: "Time To First Byte is hoger dan 1500 ms.",
-      fixHint: "Optimaliseer server-side rendering, database-queries of voeg HTTP-caching toe."
+      title: `Slow TTFB (${trace.ttfbMs} ms)`,
+      detail: "Time To First Byte exceeds 1500 ms.",
+      fixHint: "Optimize server-side rendering, database queries, or add HTTP caching."
     });
   } else if (trace.ttfbMs > 800) {
     findings.push({
       id: "ttfb",
       severity: "warning",
       category: "overview",
-      title: `Matige TTFB (${trace.ttfbMs} ms)`,
-      detail: "Time To First Byte ligt tussen 800 ms en 1500 ms.",
-      fixHint: "Overweeg caching of streaming SSR om onder 800 ms te komen."
+      title: `Moderate TTFB (${trace.ttfbMs} ms)`,
+      detail: "Time To First Byte is between 800 ms and 1500 ms.",
+      fixHint: "Consider caching or streaming SSR to get under 800 ms."
     });
   } else {
     findings.push({
       id: "ttfb",
       severity: "pass",
       category: "overview",
-      title: `Snelle TTFB (${trace.ttfbMs} ms)`,
-      detail: "Time To First Byte is onder 800 ms."
+      title: `Fast TTFB (${trace.ttfbMs} ms)`,
+      detail: "Time To First Byte is under 800 ms."
     });
+  }
+  const contentType = trace.headers["content-type"] ?? "";
+  const isHtml2 = !contentType || /text\/html|application\/xhtml\+xml/i.test(contentType);
+  if (!isHtml2) {
+    findings.push({
+      id: "non-html-content",
+      severity: "warning",
+      category: "overview",
+      title: "Non-HTML Content-Type",
+      detail: `Expected HTML but received "${contentType}". DOM and SSR checks were skipped.`,
+      fixHint: "Verify you are scanning an HTML page URL rather than a JSON, PDF, or binary endpoint."
+    });
+    const summary2 = summarizeFindings(findings, { fatal: isFatalHttp });
+    const structuredContent2 = {
+      tool: "scan_page",
+      score: summary2.score,
+      url: rawUrl,
+      finalUrl: trace.finalUrl,
+      status: trace.status,
+      ttfbMs: trace.ttfbMs,
+      redirectChain: trace.redirectChain,
+      meta: {
+        title: "",
+        description: "",
+        canonical: "",
+        robots: trace.headers["x-robots-tag"] ?? "",
+        xRobotsTag: trace.headers["x-robots-tag"] ?? "",
+        viewport: "",
+        h1Count: 0,
+        h1Texts: [],
+        lang: "",
+        og: {},
+        jsonLdCount: 0
+      },
+      ssr: {
+        wordCount: 0,
+        htmlBytes: trace.bodyBytes,
+        textToHtmlRatio: 0,
+        emptySpaRoots: [],
+        suspectedClientOnlySpa: false
+      },
+      summary: summary2,
+      findings
+    };
+    return {
+      text: formatFindingsText(`SEO & SSR Scan: ${trace.finalUrl}`, findings, summary2),
+      structuredContent: structuredContent2
+    };
   }
   const $2 = load(trace.body);
   const title = $2("title").first().text().trim();
-  const description = ($2('meta[name="description"]').attr("content") ?? "").trim();
-  const canonical = ($2('link[rel="canonical"]').attr("href") ?? "").trim();
-  const robots = ($2('meta[name="robots"]').attr("content") ?? "").trim();
+  const description = ($2('meta[name="description" i]').attr("content") ?? "").trim();
+  const viewport = ($2('meta[name="viewport" i]').attr("content") ?? "").trim();
+  const robotsContents = $2("meta[name]").filter((_, el) => {
+    const n = ($2(el).attr("name") ?? "").trim().toLowerCase();
+    return n === "robots" || n === "googlebot";
+  }).map((_, el) => ($2(el).attr("content") ?? "").trim()).get().filter(Boolean);
+  const robots = robotsContents.join(", ");
   const xRobotsTag = (trace.headers["x-robots-tag"] ?? "").trim();
   const lang = ($2("html").attr("lang") ?? "").trim();
   const h1Texts = $2("h1").map((_, el) => $2(el).text().replace(/\s+/g, " ").trim()).get().filter((t) => t.length > 0);
-  const h1Count = $2("h1").length;
+  const h1Count = h1Texts.length;
   const og = {};
   for (const prop2 of ["og:title", "og:description", "og:image", "og:url"]) {
     const val2 = ($2(`meta[property="${prop2}"]`).attr("content") ?? "").trim();
     if (val2) og[prop2] = val2;
   }
-  const jsonLdCount = $2('script[type="application/ld+json"]').length;
+  const jsonLdCount = $2("script[type]").filter((_, el) => ($2(el).attr("type") ?? "").toLowerCase().includes("application/ld+json")).length;
   if (!title) {
     findings.push({
       id: "missing-title",
       severity: "critical",
       category: "overview",
-      title: "Ontbrekende <title>",
-      detail: "Er is geen <title>-tag gevonden in de ruwe HTML.",
-      fixHint: "Voeg een unieke, beschrijvende <title> (30-60 tekens) toe in <head>."
+      title: "Missing <title>",
+      detail: "No <title> tag was found in the raw HTML.",
+      fixHint: "Add a unique, descriptive <title> (30-60 chars) inside <head>."
     });
   } else if (title.length < 15 || title.length > 65) {
     findings.push({
       id: "title-length",
       severity: "warning",
       category: "overview",
-      title: `Suboptimale <title>-lengte (${title.length} tekens)`,
+      title: `Suboptimal <title> length (${title.length} chars)`,
       detail: `"${title}"`,
-      fixHint: "Houd de <title> bij voorkeur tussen 15 en 65 tekens."
+      fixHint: "Aim for a <title> between 30 and 60 characters."
     });
   } else {
     findings.push({
       id: "title-ok",
       severity: "pass",
       category: "overview",
-      title: `<title> aanwezig (${title.length} tekens)`,
+      title: `<title> present (${title.length} chars)`,
       detail: `"${title}"`
     });
   }
@@ -68190,118 +68325,141 @@ async function runScanPage(rawUrl) {
       id: "missing-description",
       severity: "warning",
       category: "overview",
-      title: "Ontbrekende meta description",
-      detail: 'Geen <meta name="description"> gevonden.',
-      fixHint: 'Voeg <meta name="description" content="..."> (120-155 tekens) toe in <head>.'
+      title: "Missing meta description",
+      detail: 'No <meta name="description"> found.',
+      fixHint: "Add a compelling meta description of 120-155 characters."
     });
-  } else if (description.length > 160) {
+  } else if (description.length < 50 || description.length > 165) {
     findings.push({
-      id: "description-long",
+      id: "description-length",
       severity: "warning",
       category: "overview",
-      title: `Lange meta description (${description.length} tekens)`,
-      detail: "Wordt mogelijk afgekapt in zoekresultaten (> 160 tekens).",
-      fixHint: "Cort de meta description in tot maximaal 155-160 tekens."
+      title: `Meta description length (${description.length} chars)`,
+      detail: `"${description.slice(0, 120)}${description.length > 120 ? "..." : ""}"`,
+      fixHint: "Keep meta descriptions between 50 and 160 characters."
     });
   } else {
     findings.push({
       id: "description-ok",
       severity: "pass",
       category: "overview",
-      title: `Meta description aanwezig (${description.length} tekens)`,
-      detail: description
+      title: `Meta description present (${description.length} chars)`,
+      detail: `"${description.slice(0, 120)}${description.length > 120 ? "..." : ""}"`
     });
   }
-  if (!canonical) {
+  if (!viewport) {
     findings.push({
-      id: "missing-canonical",
+      id: "missing-viewport",
       severity: "warning",
       category: "overview",
-      title: "Ontbrekende canonical URL",
-      detail: 'Geen <link rel="canonical"> gevonden.',
-      fixHint: 'Voeg <link rel="canonical" href="..."> toe om duplicate content te voorkomen.'
-    });
-  } else {
-    findings.push({
-      id: "canonical-ok",
-      severity: "pass",
-      category: "overview",
-      title: "Canonical URL aanwezig",
-      detail: canonical
+      title: 'Missing <meta name="viewport">',
+      detail: "No viewport meta tag found in <head>.",
+      fixHint: 'Add <meta name="viewport" content="width=device-width, initial-scale=1"> for mobile indexing.'
     });
   }
   const combinedRobots = `${robots} ${xRobotsTag}`.toLowerCase();
-  if (combinedRobots.includes("noindex")) {
+  const hasNoindex = /\b(noindex|none)\b/.test(combinedRobots);
+  if (hasNoindex) {
     findings.push({
       id: "noindex-active",
       severity: "critical",
       category: "overview",
-      title: "noindex actief",
-      detail: `Robots-instructie blokkeert indexatie (${robots || xRobotsTag}).`,
-      fixHint: `Verwijder 'noindex' uit <meta name="robots"> en X-Robots-Tag voordat je live gaat.`
-    });
-  } else if (combinedRobots.includes("nofollow")) {
-    findings.push({
-      id: "nofollow-active",
-      severity: "warning",
-      category: "overview",
-      title: "nofollow actief",
-      detail: `Robots-instructie bevat nofollow (${robots || xRobotsTag}).`,
-      fixHint: "Controleer of nofollow op deze pagina bedoeld is."
-    });
-  } else {
-    findings.push({
-      id: "indexable",
-      severity: "pass",
-      category: "overview",
-      title: "Pagina indexeerbaar",
-      detail: "Geen noindex gevonden in HTML of X-Robots-Tag."
+      title: "noindex / none directive active",
+      detail: `Page is blocked from indexing (meta robots: "${robots || "-"}" | X-Robots-Tag: "${xRobotsTag || "-"}").`,
+      fixHint: "Remove noindex/none if this page should appear in search results and AI answers."
     });
   }
-  if (h1Count === 0) {
+  const canonicalEls = $2('link[rel="canonical" i]');
+  const canonical = (canonicalEls.first().attr("href") ?? "").trim();
+  if (canonicalEls.length === 0 || !canonical) {
+    findings.push({
+      id: "missing-canonical",
+      severity: "warning",
+      category: "overview",
+      title: "Missing canonical URL",
+      detail: 'No <link rel="canonical"> found.',
+      fixHint: `Add <link rel="canonical" href="${trace.finalUrl}"> inside <head>.`
+    });
+  } else if (canonicalEls.length > 1) {
+    findings.push({
+      id: "canonical-duplicate",
+      severity: "warning",
+      category: "overview",
+      title: `Duplicate canonical tags (${canonicalEls.length})`,
+      detail: `Found ${canonicalEls.length} <link rel="canonical"> tags; search engines may ignore all of them.`,
+      fixHint: 'Keep exactly one <link rel="canonical"> inside <head>.'
+    });
+  } else if ($2('head link[rel="canonical" i]').length === 0) {
+    findings.push({
+      id: "canonical-outside-head",
+      severity: "warning",
+      category: "overview",
+      title: "Canonical tag outside <head>",
+      detail: `<link rel="canonical" href="${canonical}"> was found outside <head>.`,
+      fixHint: 'Move <link rel="canonical"> into <head>.'
+    });
+  } else {
+    let isAbsoluteValid = false;
+    try {
+      const parsedCanon = new URL(canonical);
+      isAbsoluteValid = parsedCanon.protocol === "http:" || parsedCanon.protocol === "https:";
+    } catch {
+      isAbsoluteValid = false;
+    }
+    if (!isAbsoluteValid) {
+      findings.push({
+        id: "canonical-relative",
+        severity: "warning",
+        category: "overview",
+        title: "Relative or invalid canonical URL",
+        detail: `Canonical "${canonical}" is not an absolute http(s) URL.`,
+        fixHint: `Use an absolute canonical URL such as "${trace.finalUrl}".`
+      });
+    } else if (canonical.replace(/\/$/, "") !== trace.finalUrl.replace(/\/$/, "")) {
+      findings.push({
+        id: "canonical-mismatch",
+        severity: "warning",
+        category: "overview",
+        title: "Canonical URL differs from final URL",
+        detail: `Canonical "${canonical}" != final URL "${trace.finalUrl}".`,
+        fixHint: "Verify this is intentional; otherwise point canonical to the final URL."
+      });
+    } else {
+      findings.push({
+        id: "canonical-ok",
+        severity: "pass",
+        category: "overview",
+        title: "Canonical URL valid",
+        detail: canonical
+      });
+    }
+  }
+  if (h1Texts.length === 0) {
+    const rawH1Count = $2("h1").length;
     findings.push({
       id: "missing-h1",
       severity: "critical",
       category: "overview",
-      title: "Ontbrekende <h1>",
-      detail: "Er is geen <h1>-kop gevonden in de ruwe HTML.",
-      fixHint: "Voeg precies \xE9\xE9n duidelijke <h1>-kop toe met het hoofdonderwerp van de pagina."
+      title: rawH1Count > 0 ? "Empty <h1> tag" : "Missing <h1>",
+      detail: rawH1Count > 0 ? `Found ${rawH1Count} <h1> tag(s) in raw HTML, but all are empty.` : "No <h1> heading found in the raw HTML.",
+      fixHint: "Add a single, visible <h1> with the main page heading in the SSR HTML."
     });
-  } else if (h1Count > 1) {
+  } else if (h1Texts.length > 1) {
     findings.push({
       id: "multiple-h1",
       severity: "warning",
       category: "overview",
-      title: `Meerdere <h1>-koppen (${h1Count})`,
+      title: `Multiple <h1> tags (${h1Texts.length})`,
       detail: h1Texts.slice(0, 3).join(" | "),
-      fixHint: "Gebruik idealiter \xE9\xE9n <h1> voor de hoofdtitel en <h2>/<h3> voor subsecties."
+      fixHint: "Use a single <h1> per page for clear document hierarchy."
     });
   } else {
     findings.push({
       id: "h1-ok",
       severity: "pass",
       category: "overview",
-      title: "E\xE9n <h1> aanwezig",
-      detail: h1Texts[0] ?? "(leeg)"
-    });
-  }
-  const missingOg = ["og:title", "og:description", "og:image"].filter((k) => !og[k]);
-  if (missingOg.length > 0) {
-    findings.push({
-      id: "missing-og",
-      severity: "warning",
-      category: "overview",
-      title: "Incomplete Open Graph tags",
-      detail: `Ontbreekt: ${missingOg.join(", ")}.`,
-      fixHint: `Voeg ${missingOg.join(", ")} meta-tags toe in <head> voor sociale previews en AI-snippets.`
-    });
-  } else {
-    findings.push({
-      id: "og-ok",
-      severity: "pass",
-      category: "overview",
-      title: "Open Graph tags compleet",
-      detail: "og:title, og:description en og:image aanwezig."
+      title: "<h1> present",
+      detail: `"${h1Texts[0]}"`
     });
   }
   if (!lang) {
@@ -68309,49 +68467,60 @@ async function runScanPage(rawUrl) {
       id: "missing-lang",
       severity: "warning",
       category: "overview",
-      title: "Ontbrekend lang-attribuut op <html>",
-      detail: "Zoekmachines en schermlezers weten niet in welke taal de pagina is.",
-      fixHint: 'Voeg lang="nl" (of "en") toe aan de <html>-tag.'
+      title: "Missing lang attribute on <html>",
+      detail: '<html lang="..."> is not set.',
+      fixHint: 'Add lang="en" or lang="nl" to the <html> element.'
     });
   }
+  const $clone = load(trace.body);
+  $clone("script, style, noscript, svg").remove();
+  const visibleText = $clone("body").text().replace(/\s+/g, " ").trim();
+  const wordCount = visibleText ? visibleText.split(" ").length : 0;
+  const htmlBytes = trace.bodyBytes;
+  const textToHtmlRatio = htmlBytes > 0 ? Number((visibleText.length / htmlBytes).toFixed(3)) : 0;
   const emptySpaRoots = [];
   for (const sel of SPA_ROOT_SELECTORS) {
-    const el = $2(sel).first();
-    if (el.length > 0) {
-      const innerText2 = el.text().replace(/\s+/g, " ").trim();
-      if (innerText2.length < 30) {
-        emptySpaRoots.push(sel);
-      }
+    const el = $clone(sel);
+    if (el.length > 0 && el.text().trim().length < 20) {
+      emptySpaRoots.push(sel);
     }
   }
-  const $clone = load(trace.body);
-  $clone("script, style, noscript, template, svg").remove();
-  const visibleText = $clone("body").text().replace(/\s+/g, " ").trim();
-  const wordCount = visibleText ? visibleText.split(" ").filter(Boolean).length : 0;
-  const htmlBytes = trace.bodyBytes;
-  const textToHtmlRatio = htmlBytes > 0 ? Number((Buffer.byteLength(visibleText, "utf8") / htmlBytes).toFixed(3)) : 0;
-  const suspectedClientOnlySpa = emptySpaRoots.length > 0 || wordCount < 100;
+  const suspectedClientOnlySpa = emptySpaRoots.length > 0 && wordCount < 100;
   if (suspectedClientOnlySpa) {
     findings.push({
       id: "ssr-spa-warning",
       severity: "critical",
       category: "overview",
-      title: "Vermoedelijke lege client-side SPA",
-      detail: emptySpaRoots.length > 0 ? `Lege root-container(s) (${emptySpaRoots.join(", ")}) en ${wordCount} zichtbare woorden in de ruwe HTML.` : `Slechts ${wordCount} zichtbare woorden in de ruwe HTML (< 100 woorden).`,
-      fixHint: "Schakel Server-Side Rendering (SSR) of Static Site Generation (SSG) in zodat crawlers zonder JavaScript direct de volledige HTML-inhoud zien."
+      title: "Possible client-only SPA shell (broken SSR)",
+      detail: `Only ${wordCount} visible words in raw HTML and empty mount(s): ${emptySpaRoots.join(", ")}.`,
+      fixHint: "Enable Server-Side Rendering (SSR) or Static Site Generation (SSG) so crawlers receive rendered content."
+    });
+  } else if (wordCount < 100) {
+    findings.push({
+      id: "ssr-thin-content",
+      severity: "warning",
+      category: "overview",
+      title: `Thin SSR content (${wordCount} words)`,
+      detail: `Raw HTML contains ${wordCount} visible words (ratio ${(textToHtmlRatio * 100).toFixed(1)}%).`,
+      fixHint: "Render meaningful copy server-side for stronger SEO and AI-citation visibility."
     });
   } else {
     findings.push({
       id: "ssr-ok",
       severity: "pass",
       category: "overview",
-      title: `SSR-inhoud gedetecteerd (${wordCount} woorden)`,
-      detail: `Tekst/HTML-ratio: ${(textToHtmlRatio * 100).toFixed(1)}%.`
+      title: `SSR content rendered (${wordCount} words)`,
+      detail: `Text-to-HTML ratio ${(textToHtmlRatio * 100).toFixed(1)}%.`
     });
   }
-  const summary = summarizeFindings(findings);
+  const cap = isFatalHttp ? 0 : hasNoindex || suspectedClientOnlySpa ? 25 : void 0;
+  const summary = summarizeFindings(findings, {
+    fatal: isFatalHttp,
+    cap
+  });
   const structuredContent = {
     tool: "scan_page",
+    score: summary.score,
     url: rawUrl,
     finalUrl: trace.finalUrl,
     status: trace.status,
@@ -68363,6 +68532,7 @@ async function runScanPage(rawUrl) {
       canonical,
       robots,
       xRobotsTag,
+      viewport,
       h1Count,
       h1Texts,
       lang,
@@ -68380,11 +68550,7 @@ async function runScanPage(rawUrl) {
     findings
   };
   return {
-    text: formatFindingsText(
-      `Pagina-scan voor ${trace.finalUrl} (HTTP ${trace.status}, ${trace.ttfbMs} ms)`,
-      findings,
-      summary
-    ),
+    text: formatFindingsText(`SEO & SSR Scan: ${trace.finalUrl}`, findings, summary),
     structuredContent
   };
 }
@@ -68457,7 +68623,9 @@ function evaluateRobots(content, userAgent, pathWithQuery) {
       if (ua !== "*" && targetAgent.includes(ua)) {
         if (!matchedAgent || ua.length > matchedAgent.length) {
           matchedAgent = ua;
-          rules = group.rules;
+          rules = [...group.rules];
+        } else if (ua === matchedAgent) {
+          rules.push(...group.rules);
         }
       }
     }
@@ -68478,7 +68646,7 @@ function evaluateRobots(content, userAgent, pathWithQuery) {
   let bestRule = null;
   let bestScore = -1;
   for (const rule of rules) {
-    if (rule.type === "disallow" && rule.pattern === "") {
+    if (rule.pattern === "") {
       continue;
     }
     const re = patternToRegex(rule.pattern);
@@ -68502,189 +68670,383 @@ function evaluateRobots(content, userAgent, pathWithQuery) {
 // src/server/tools/checkAiBots.ts
 var AI_BOTS = [
   {
-    name: "GPTBot",
-    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)"
+    bot: "OAI-SearchBot",
+    role: "ai-search",
+    userAgent: "OAI-SearchBot/1.0 (+https://openai.com/searchbot)"
   },
   {
-    name: "OAI-SearchBot",
-    userAgent: "OAI-SearchBot/1.0; +https://openai.com/searchbot"
-  },
-  {
-    name: "ClaudeBot",
-    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)"
-  },
-  {
-    name: "PerplexityBot",
+    bot: "PerplexityBot",
+    role: "ai-search",
     userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)"
   },
   {
-    name: "Googlebot",
+    bot: "Claude-SearchBot",
+    role: "ai-search",
+    userAgent: "Claude-SearchBot/1.0 (+https://www.anthropic.com/claudebot)"
+  },
+  {
+    bot: "ChatGPT-User",
+    role: "ai-user",
+    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot"
+  },
+  {
+    bot: "GPTBot",
+    role: "ai-training",
+    userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.1; +https://openai.com/gptbot"
+  },
+  {
+    bot: "ClaudeBot",
+    role: "ai-training",
+    userAgent: "ClaudeBot/1.0 (+https://www.anthropic.com/claudebot)"
+  },
+  {
+    bot: "Google-Extended",
+    role: "ai-training",
+    userAgent: "Google-Extended"
+  },
+  {
+    bot: "Googlebot",
+    role: "search-engine",
     userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
   }
 ];
-async function runCheckAiBots(rawUrl) {
-  let parsed;
+function analyzeLlmsTxt(body) {
+  const trimmed = body.trim();
+  const hasH1 = /^#\s+\S+/m.test(trimmed);
+  const hasBlockquote = /^>\s+\S+/m.test(trimmed);
+  const sectionCount = (trimmed.match(/^##\s+\S+/gm) ?? []).length;
+  const linkCount = (trimmed.match(/\[[^\]]+\]\(https?:\/\/[^)]+\)/g) ?? []).length;
+  const charCount = trimmed.length;
+  const issues = [];
+  if (charCount < 100) issues.push("too-thin (<100 chars)");
+  if (!hasH1) issues.push("missing-#-H1-title");
+  if (!hasBlockquote) issues.push("missing->-blockquote-summary");
+  if (sectionCount === 0) issues.push("missing-##-sections");
+  if (linkCount === 0) issues.push("no-markdown-links");
+  if (charCount > 20 * 1024) issues.push("large-file (>20KB, consider /llms-full.txt)");
+  return { hasH1, hasBlockquote, sectionCount, linkCount, charCount, issues };
+}
+function gradeFromScore(score) {
+  if (score >= 90) return "A";
+  if (score >= 75) return "B";
+  if (score >= 60) return "C";
+  if (score >= 40) return "D";
+  return "F";
+}
+async function runCheckAiBots(rawUrl, opts) {
+  const timeoutMs = opts?.timeoutMs ?? 4e3;
+  const baseTrace = await fetchWithTrace(rawUrl, {
+    timeoutMs,
+    method: "HEAD",
+    skipBody: true
+  });
+  const findings = [];
+  let origin = rawUrl;
+  let pathWithQuery = "/";
   try {
-    parsed = new URL(normalizeUrl(rawUrl));
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Ongeldige URL.";
-    const findings2 = [
-      {
-        id: "invalid-url",
-        severity: "critical",
-        category: "ai-bots",
-        title: "Ongeldige URL",
-        detail: msg
-      }
-    ];
-    const summary2 = summarizeFindings(findings2);
+    const u = new URL(baseTrace.finalUrl);
+    origin = u.origin;
+    pathWithQuery = `${u.pathname}${u.search}`;
+  } catch {
+    findings.push({
+      id: "invalid-url",
+      severity: "critical",
+      category: "ai-bots",
+      title: "Invalid URL",
+      detail: `Could not parse "${rawUrl}" as an http(s) URL.`
+    });
+    const summary2 = summarizeFindings(findings, { fatal: true });
+    const geoScore2 = {
+      score: 0,
+      grade: "F",
+      breakdown: { aiSearchAccess: 0, llmsTxtQuality: 0, robotsHygiene: 0, wafAndLatency: 0 }
+    };
     return {
-      text: formatFindingsText(`AI-bot check mislukt voor ${rawUrl}`, findings2, summary2),
+      text: formatFindingsText(`AI-Bot & GEO Check failed for ${rawUrl}`, findings, summary2),
       structuredContent: {
         tool: "check_ai_bots",
+        score: 0,
+        geoScore: geoScore2,
         url: rawUrl,
-        origin: rawUrl,
+        origin,
         robotsTxt: { found: false, status: 0, sitemaps: [] },
-        llmsTxt: { found: false, valid: false, status: 0, preview: "" },
+        llmsTxt: {
+          found: false,
+          status: 0,
+          valid: false,
+          bytes: 0,
+          preview: "",
+          quality: { hasH1: false, hasBlockquote: false, sectionCount: 0, linkCount: 0, charCount: 0, issues: [] }
+        },
         bots: [],
         summary: summary2,
-        findings: findings2
+        findings
       }
     };
   }
-  const origin = parsed.origin;
-  const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+  if (baseTrace.error) {
+    findings.push({
+      id: "unreachable",
+      severity: "critical",
+      category: "ai-bots",
+      title: `Host unreachable (${baseTrace.error.code})`,
+      detail: baseTrace.error.message,
+      fixHint: `Verify that ${origin} is running and reachable.`
+    });
+    const summary2 = summarizeFindings(findings, { fatal: true });
+    const geoScore2 = {
+      score: 0,
+      grade: "F",
+      breakdown: { aiSearchAccess: 0, llmsTxtQuality: 0, robotsHygiene: 0, wafAndLatency: 0 }
+    };
+    return {
+      text: formatFindingsText(`AI-Bot & GEO Check failed for ${rawUrl}`, findings, summary2),
+      structuredContent: {
+        tool: "check_ai_bots",
+        score: 0,
+        geoScore: geoScore2,
+        url: rawUrl,
+        origin,
+        robotsTxt: { found: false, status: 0, sitemaps: [] },
+        llmsTxt: {
+          found: false,
+          status: 0,
+          valid: false,
+          bytes: 0,
+          preview: "",
+          quality: { hasH1: false, hasBlockquote: false, sectionCount: 0, linkCount: 0, charCount: 0, issues: [] }
+        },
+        bots: [],
+        summary: summary2,
+        findings
+      }
+    };
+  }
   const [robotsTrace, llmsTrace, ...botTraces] = await Promise.all([
-    fetchWithTrace(`${origin}/robots.txt`, { timeoutMs: 4e3, maxBodyBytes: 256 * 1024 }),
-    fetchWithTrace(`${origin}/llms.txt`, { timeoutMs: 4e3, maxBodyBytes: 256 * 1024 }),
+    fetchWithTrace(`${origin}/robots.txt`, { timeoutMs, maxBodyBytes: 512 * 1024 }),
+    fetchWithTrace(`${origin}/llms.txt`, { timeoutMs, maxBodyBytes: 256 * 1024 }),
     ...AI_BOTS.map(
-      (bot) => fetchWithTrace(parsed.toString(), {
-        timeoutMs: 4e3,
+      (b) => fetchWithTrace(baseTrace.finalUrl, {
+        timeoutMs,
+        method: "HEAD",
         skipBody: true,
-        headers: { "user-agent": bot.userAgent }
+        headers: { "user-agent": b.userAgent }
       })
     )
   ]);
-  const findings = [];
-  const robotsFound = robotsTrace.ok && robotsTrace.status === 200;
-  const robotsContent = robotsFound ? robotsTrace.body : "";
-  const parsedRobots = robotsFound ? parseRobotsTxt(robotsContent) : { groups: [], sitemaps: [] };
-  if (!robotsFound) {
+  const robotsFound = robotsTrace.status === 200 && !robotsTrace.error;
+  const robotsBody = robotsFound ? robotsTrace.body : "";
+  const parsedRobots = robotsFound ? parseRobotsTxt(robotsBody) : { groups: [], sitemaps: [] };
+  if (robotsTrace.status >= 500) {
     findings.push({
-      id: "missing-robots-txt",
+      id: "robots-5xx",
+      severity: "critical",
+      category: "ai-bots",
+      title: `/robots.txt returned HTTP ${robotsTrace.status}`,
+      detail: "Crawlers treat 5xx on robots.txt as a temporary full-site block.",
+      fixHint: "Ensure /robots.txt returns HTTP 200 or 404, never 5xx."
+    });
+  } else if (!robotsFound) {
+    findings.push({
+      id: "missing-robots",
       severity: "warning",
       category: "ai-bots",
-      title: "Geen /robots.txt gevonden",
-      detail: `HTTP ${robotsTrace.status || 0} op ${origin}/robots.txt.`,
-      fixHint: "Voeg een /robots.txt toe met duidelijke regels voor zoekmachines en AI-crawlers."
+      title: "No /robots.txt found",
+      detail: `GET ${origin}/robots.txt returned HTTP ${robotsTrace.status}.`,
+      fixHint: "Add a /robots.txt with explicit rules and a Sitemap: directive."
     });
   } else {
     findings.push({
-      id: "robots-txt-ok",
+      id: "robots-ok",
       severity: "pass",
       category: "ai-bots",
-      title: "/robots.txt aanwezig",
-      detail: `${parsedRobots.sitemaps.length} sitemap(s) gevonden.`
+      title: "/robots.txt found",
+      detail: parsedRobots.sitemaps.length > 0 ? `Sitemaps: ${parsedRobots.sitemaps.join(", ")}` : "No Sitemap: directive found in robots.txt."
     });
   }
+  const llmsFound = llmsTrace.status === 200 && !llmsTrace.error;
   const llmsContentType = (llmsTrace.headers["content-type"] ?? "").toLowerCase();
-  const llmsBodyTrimmed = llmsTrace.body.trim();
-  const looksLikeHtml = llmsContentType.includes("text/html") || /^<!doctype\s+html/i.test(llmsBodyTrimmed) || /^<html/i.test(llmsBodyTrimmed);
-  const llmsFound = llmsTrace.status === 200;
-  const llmsValid = llmsFound && !looksLikeHtml && llmsBodyTrimmed.length > 0;
-  if (!llmsValid) {
+  const llmsLooksLikeHtml = llmsContentType.includes("text/html") || /^\s*<!doctype\s+html/i.test(llmsTrace.body) || /^\s*<html/i.test(llmsTrace.body);
+  const llmsValid = llmsFound && !llmsLooksLikeHtml && llmsTrace.body.trim().length > 0;
+  const llmsQuality = llmsValid ? analyzeLlmsTxt(llmsTrace.body) : { hasH1: false, hasBlockquote: false, sectionCount: 0, linkCount: 0, charCount: 0, issues: [] };
+  if (!llmsFound) {
     findings.push({
       id: "missing-llms-txt",
       severity: "warning",
       category: "ai-bots",
-      title: "Geen geldig /llms.txt bestand",
-      detail: llmsFound ? "/llms.txt gaf HTML terug (waarschijnlijk een SPA fallback) in plaats van platte tekst/Markdown." : `HTTP ${llmsTrace.status || 0} op ${origin}/llms.txt.`,
-      fixHint: "Voeg een /llms.txt (Markdown) toe in public/ om AI-agents te helpen je site te begrijpen."
+      title: "No /llms.txt found",
+      detail: `GET ${origin}/llms.txt returned HTTP ${llmsTrace.status}.`,
+      fixHint: "Add /llms.txt (llmstxt.org) with an # H1 title, > summary, and ## sections."
+    });
+  } else if (llmsLooksLikeHtml) {
+    findings.push({
+      id: "llms-txt-html-fallback",
+      severity: "warning",
+      category: "ai-bots",
+      title: "/llms.txt returns HTML (SPA fallback)",
+      detail: "The server returned text/html instead of plain-text/Markdown.",
+      fixHint: "Serve /llms.txt as a static text/markdown file."
+    });
+  } else if (llmsQuality.issues.length > 0) {
+    findings.push({
+      id: "llms-txt-quality",
+      severity: "warning",
+      category: "ai-bots",
+      title: `/llms.txt found (${llmsTrace.bodyBytes} B) with quality hints`,
+      detail: `Issues: ${llmsQuality.issues.join(", ")}.`,
+      fixHint: "Include # Title, > blockquote summary, ## section headings, and [label](url) links."
     });
   } else {
     findings.push({
       id: "llms-txt-ok",
       severity: "pass",
       category: "ai-bots",
-      title: "/llms.txt aanwezig",
-      detail: `${llmsBodyTrimmed.length} tekens beschikbaar voor AI-agents.`
+      title: `/llms.txt valid (${llmsTrace.bodyBytes} B)`,
+      detail: `${llmsQuality.sectionCount} sections, ${llmsQuality.linkCount} links.`
     });
   }
-  const bots = AI_BOTS.map((bot, idx) => {
+  const bots = AI_BOTS.map((botDef, idx) => {
     const trace = botTraces[idx];
-    const evalRes = robotsFound ? evaluateRobots(robotsContent, bot.name, pathWithQuery) : { allowed: true, matchedAgent: null, matchedRule: null };
-    const wafBlocked = trace.status === 403 || trace.status === 429;
-    const ruleLabel = evalRes.matchedRule ? `${evalRes.matchedRule.type}: ${evalRes.matchedRule.pattern}` : null;
-    if (!evalRes.allowed) {
-      findings.push({
-        id: `robots-block-${bot.name.toLowerCase()}`,
-        severity: "critical",
-        category: "ai-bots",
-        title: `${bot.name} geblokkeerd in robots.txt`,
-        detail: `Regel '${ruleLabel}' blokkeert ${pathWithQuery}.`,
-        fixHint: `Sta ${bot.name} toe in /robots.txt als je zichtbaar wilt zijn in AI-zoekmachines.`
-      });
-    }
-    if (wafBlocked) {
-      findings.push({
-        id: `waf-block-${bot.name.toLowerCase()}`,
-        severity: "critical",
-        category: "ai-bots",
-        title: `WAF/Firewall blokkeert ${bot.name} (HTTP ${trace.status})`,
-        detail: `Live HTTP-verzoek met User-Agent ${bot.name} kreeg HTTP ${trace.status}.`,
-        fixHint: `Controleer Cloudflare Bot Fight Mode of WAF-regels en whitelist ${bot.name}.`
-      });
-    } else if (trace.error) {
-      findings.push({
-        id: `probe-err-${bot.name.toLowerCase()}`,
-        severity: "warning",
-        category: "ai-bots",
-        title: `${bot.name} probe mislukt (${trace.error.code})`,
-        detail: trace.error.message
-      });
-    } else if (evalRes.allowed && trace.status >= 200 && trace.status < 400) {
-      findings.push({
-        id: `bot-ok-${bot.name.toLowerCase()}`,
-        severity: "pass",
-        category: "ai-bots",
-        title: `${bot.name} toegestaan (HTTP ${trace.status})`,
-        detail: `Zowel robots.txt als live HTTP-probe (${trace.ttfbMs} ms) zijn groen.`
-      });
-    }
+    const evalRes = robotsFound ? evaluateRobots(robotsBody, botDef.userAgent, pathWithQuery) : { allowed: true, matchedAgent: null, matchedRule: null };
+    const challengeRedirect = trace.redirectChain.some(
+      (r) => /cdn-cgi\/challenge|captcha/i.test(r.url)
+    );
+    const cfMitigated = Boolean(trace.headers["cf-mitigated"]);
+    const wafBlocked = trace.status === 403 || trace.status === 429 || cfMitigated || challengeRedirect;
+    let verdict = "allowed";
+    if (trace.error) verdict = "unreachable";
+    else if (!evalRes.allowed) verdict = "robots-blocked";
+    else if (wafBlocked) verdict = "waf-blocked";
+    else if (trace.status >= 400 || trace.status === 0) verdict = "http-error";
     return {
-      bot: bot.name,
-      userAgent: bot.userAgent,
+      bot: botDef.bot,
+      role: botDef.role,
+      userAgent: botDef.userAgent,
       robotsAllowed: evalRes.allowed,
-      robotsMatchedRule: ruleLabel,
+      matchedAgent: evalRes.matchedAgent,
+      robotsRule: evalRes.matchedRule ? `${evalRes.matchedRule.type}: ${evalRes.matchedRule.pattern}` : null,
       httpStatus: trace.status,
       ttfbMs: trace.ttfbMs,
       wafBlocked,
+      verdict,
       error: trace.error?.message
     };
   });
-  const summary = summarizeFindings(findings);
-  const structuredContent = {
-    tool: "check_ai_bots",
-    url: parsed.toString(),
-    origin,
-    robotsTxt: {
-      found: robotsFound,
-      status: robotsTrace.status,
-      sitemaps: parsedRobots.sitemaps
-    },
-    llmsTxt: {
-      found: llmsFound,
-      valid: llmsValid,
-      status: llmsTrace.status,
-      preview: llmsValid ? llmsBodyTrimmed.slice(0, 300) : ""
-    },
-    bots,
-    summary,
-    findings
+  for (const b of bots) {
+    const isCriticalRole = b.role === "ai-search" || b.role === "ai-user" || b.role === "search-engine";
+    if (b.verdict === "robots-blocked") {
+      findings.push({
+        id: `robots-blocked-${b.bot.toLowerCase()}`,
+        severity: isCriticalRole ? "critical" : "warning",
+        category: "ai-bots",
+        title: `${b.bot} (${b.role}) blocked in robots.txt`,
+        detail: `Matched ${b.matchedAgent ?? "*"} (${b.robotsRule ?? "Disallow"}).`,
+        fixHint: isCriticalRole ? `Allow ${b.bot} in /robots.txt so your site appears in AI search & citations.` : `Blocking ${b.bot} opts out of AI training (intentional if desired).`
+      });
+    } else if (b.verdict === "waf-blocked") {
+      findings.push({
+        id: `waf-blocked-${b.bot.toLowerCase()}`,
+        severity: isCriticalRole ? "critical" : "warning",
+        category: "ai-bots",
+        title: `${b.bot} (${b.role}) blocked by WAF/CDN (HTTP ${b.httpStatus})`,
+        detail: `User-Agent "${b.bot}" received HTTP ${b.httpStatus} or a challenge.`,
+        fixHint: `Allowlist ${b.bot} in your Cloudflare/WAF bot rules.`
+      });
+    } else if (b.verdict === "unreachable" || b.verdict === "http-error") {
+      findings.push({
+        id: `bot-error-${b.bot.toLowerCase()}`,
+        severity: "warning",
+        category: "ai-bots",
+        title: `${b.bot} (${b.role}) returned HTTP ${b.httpStatus || "error"}`,
+        detail: b.error ?? `HTTP ${b.httpStatus}`
+      });
+    }
+  }
+  const allCriticalAllowed = bots.filter((b) => b.role === "ai-search" || b.role === "ai-user" || b.role === "search-engine").every((b) => b.verdict === "allowed");
+  if (allCriticalAllowed) {
+    findings.push({
+      id: "ai-bots-ok",
+      severity: "pass",
+      category: "ai-bots",
+      title: "All AI search & user bots allowed",
+      detail: "OAI-SearchBot, PerplexityBot, Claude-SearchBot, ChatGPT-User, and Googlebot can crawl."
+    });
+  }
+  const searchBots = bots.filter((b) => b.role === "ai-search" || b.role === "ai-user");
+  const allowedSearchCount = searchBots.filter((b) => b.verdict === "allowed").length;
+  const aiSearchAccess = Math.round(allowedSearchCount / searchBots.length * 45);
+  let llmsTxtQualityScore = 0;
+  if (llmsValid) {
+    llmsTxtQualityScore = 10;
+    if (llmsQuality.hasH1) llmsTxtQualityScore += 4;
+    if (llmsQuality.hasBlockquote) llmsTxtQualityScore += 4;
+    if (llmsQuality.sectionCount > 0) llmsTxtQualityScore += 4;
+    if (llmsQuality.linkCount > 0) llmsTxtQualityScore += 3;
+  }
+  let robotsHygiene = 0;
+  if (robotsFound) {
+    robotsHygiene += 12;
+    if (parsedRobots.sitemaps.length > 0) robotsHygiene += 8;
+  }
+  const anyWaf = bots.some((b) => b.wafBlocked);
+  const avgTtfb = bots.reduce((acc, b) => acc + (b.ttfbMs || 0), 0) / Math.max(1, bots.length);
+  const wafAndLatency = (anyWaf ? 0 : 6) + (avgTtfb < 1e3 ? 4 : 0);
+  const geoTotal = clampScore(
+    aiSearchAccess + llmsTxtQualityScore + robotsHygiene + wafAndLatency
+  );
+  const geoScore = {
+    score: geoTotal,
+    grade: gradeFromScore(geoTotal),
+    breakdown: {
+      aiSearchAccess,
+      llmsTxtQuality: llmsTxtQualityScore,
+      robotsHygiene,
+      wafAndLatency
+    }
   };
+  const summary = summarizeFindings(findings);
+  summary.score = geoTotal;
+  const matrixLines = [
+    "",
+    "Bot | Role | robots.txt | HTTP | TTFB | Verdict",
+    "--- | --- | --- | --- | --- | ---",
+    ...bots.map(
+      (b) => `${b.bot} | ${b.role} | ${b.robotsAllowed ? "allow" : "block"} | ${b.httpStatus} | ${b.ttfbMs}ms | ${b.verdict}`
+    )
+  ];
+  const text3 = [
+    formatFindingsText(
+      `AI-Bot & GEO Check: ${origin} (GEO ${geoScore.score}/100, Grade ${geoScore.grade})`,
+      findings,
+      summary
+    ),
+    ...matrixLines
+  ].join("\n");
   return {
-    text: formatFindingsText(`AI-bot & GEO check voor ${origin}`, findings, summary),
-    structuredContent
+    text: text3,
+    structuredContent: {
+      tool: "check_ai_bots",
+      score: geoScore.score,
+      geoScore,
+      url: rawUrl,
+      origin,
+      robotsTxt: {
+        found: robotsFound,
+        status: robotsTrace.status,
+        sitemaps: parsedRobots.sitemaps
+      },
+      llmsTxt: {
+        found: llmsFound,
+        status: llmsTrace.status,
+        valid: llmsValid,
+        bytes: llmsTrace.bodyBytes,
+        preview: llmsTrace.body.slice(0, 300),
+        quality: llmsQuality
+      },
+      bots,
+      summary,
+      findings
+    }
   };
 }
 
@@ -68697,6 +69059,18 @@ var SCHEMA_RULES = {
   LocalBusiness: {
     required: ["name", "address"],
     recommended: ["telephone", "url"]
+  },
+  WebSite: {
+    required: ["name", "url"],
+    recommended: ["potentialAction"]
+  },
+  WebPage: {
+    required: ["name", "url"],
+    recommended: ["description"]
+  },
+  Person: {
+    required: ["name"],
+    recommended: ["url", "sameAs"]
   },
   Article: {
     required: ["headline", "author", "datePublished"],
@@ -68712,7 +69086,7 @@ var SCHEMA_RULES = {
   },
   Product: {
     required: ["name"],
-    recommended: ["image", "description"]
+    recommended: ["image", "description", "offers"]
   },
   FAQPage: {
     required: ["mainEntity"],
@@ -68730,6 +69104,21 @@ function hasValue(val2) {
   if (typeof val2 === "object") return Object.keys(val2).length > 0;
   return true;
 }
+function isValidSchemaOrgContext(ctx) {
+  if (typeof ctx === "string") {
+    return /schema\.org/i.test(ctx);
+  }
+  if (Array.isArray(ctx)) {
+    return ctx.some((item) => isValidSchemaOrgContext(item));
+  }
+  if (ctx && typeof ctx === "object") {
+    const obj = ctx;
+    return Object.values(obj).some(
+      (v) => typeof v === "string" && /schema\.org/i.test(v)
+    );
+  }
+  return false;
+}
 function normalizeTypes(rawType) {
   if (typeof rawType === "string") return [rawType];
   if (Array.isArray(rawType)) {
@@ -68739,48 +69128,133 @@ function normalizeTypes(rawType) {
 }
 function unwrapNodes(parsed) {
   const nodes = [];
-  const visit = (item, inheritedContext) => {
+  let emptyGraph = false;
+  let nonObjectRoot = false;
+  const visit = (item, inheritedContext, fromGraph = false) => {
     if (Array.isArray(item)) {
-      for (const el of item) visit(el, inheritedContext);
+      if (item.length === 0 && !fromGraph) nonObjectRoot = true;
+      for (const el of item) visit(el, inheritedContext, fromGraph);
       return;
     }
     if (item && typeof item === "object") {
       const obj = item;
       const ctx = obj["@context"] ?? inheritedContext;
-      if (Array.isArray(obj["@graph"])) {
-        for (const g of obj["@graph"]) {
-          visit(g, ctx);
+      if ("@graph" in obj) {
+        if (Array.isArray(obj["@graph"])) {
+          if (obj["@graph"].length === 0) {
+            emptyGraph = true;
+          } else {
+            for (const g of obj["@graph"]) {
+              visit(g, ctx, true);
+            }
+          }
+        } else {
+          emptyGraph = true;
         }
       } else {
-        nodes.push(ctx && !obj["@context"] ? { ...obj, "@context": ctx } : obj);
+        nodes.push({
+          node: ctx && !obj["@context"] ? { ...obj, "@context": ctx } : obj,
+          fromGraph
+        });
       }
+      return;
     }
+    nonObjectRoot = true;
   };
   visit(parsed);
-  return nodes;
+  return { nodes, emptyGraph, nonObjectRoot };
 }
-async function runValidateSchema(rawUrl) {
+function checkNestedFields(node, types, missingReq, missingRec) {
+  const isArticle = types.some(
+    (t) => ["Article", "NewsArticle", "BlogPosting"].includes(t)
+  );
+  if (isArticle && hasValue(node.author)) {
+    const authors = Array.isArray(node.author) ? node.author : [node.author];
+    for (const a of authors) {
+      if (a && typeof a === "object") {
+        const aObj = a;
+        if (!hasValue(aObj.name) && !hasValue(aObj["@id"])) {
+          missingReq.add("author.name");
+        }
+      }
+    }
+  }
+  if (types.includes("Product")) {
+    if (hasValue(node.offers)) {
+      const offers = Array.isArray(node.offers) ? node.offers : [node.offers];
+      const firstOffer = offers[0];
+      if (firstOffer && typeof firstOffer === "object") {
+        const oObj = firstOffer;
+        if (!hasValue(oObj.price) && !hasValue(oObj.lowPrice)) {
+          missingRec.add("offers.price");
+        }
+        if (!hasValue(oObj.priceCurrency)) {
+          missingRec.add("offers.priceCurrency");
+        }
+      }
+    }
+    if (hasValue(node.aggregateRating) && typeof node.aggregateRating === "object") {
+      const ar = node.aggregateRating;
+      if (!hasValue(ar.ratingValue)) {
+        missingRec.add("aggregateRating.ratingValue");
+      }
+    }
+  }
+  if (types.includes("FAQPage") && Array.isArray(node.mainEntity)) {
+    node.mainEntity.forEach((q, i) => {
+      if (!q || typeof q !== "object") return;
+      const qObj = q;
+      if (!hasValue(qObj.name)) missingReq.add(`mainEntity[${i}].name`);
+      const ans = qObj.acceptedAnswer;
+      if (!ans || typeof ans !== "object") {
+        missingReq.add(`mainEntity[${i}].acceptedAnswer`);
+      } else if (!hasValue(ans.text)) {
+        missingReq.add(`mainEntity[${i}].acceptedAnswer.text`);
+      }
+    });
+  }
+  if (types.includes("BreadcrumbList") && Array.isArray(node.itemListElement)) {
+    node.itemListElement.forEach((el, i) => {
+      if (!el || typeof el !== "object") return;
+      const eObj = el;
+      if (!hasValue(eObj.position)) missingReq.add(`itemListElement[${i}].position`);
+      if (!hasValue(eObj.name) && !hasValue(eObj.item)) {
+        missingReq.add(`itemListElement[${i}].name`);
+      }
+    });
+  }
+}
+async function runValidateSchema(rawUrl, opts) {
   const trace = await fetchWithTrace(rawUrl, {
-    timeoutMs: 8e3,
+    timeoutMs: opts?.timeoutMs ?? 8e3,
     maxBodyBytes: 2 * 1024 * 1024
   });
   const findings = [];
-  if (trace.error) {
+  if (trace.error || trace.status >= 400) {
     findings.push({
       id: "schema-fetch-error",
       severity: "critical",
       category: "schema",
-      title: `Kan pagina niet ophalen (${trace.error.code})`,
-      detail: trace.error.message
+      title: trace.error ? `Could not fetch page (${trace.error.code})` : `HTTP ${trace.status}`,
+      detail: trace.error?.message ?? `Page returned HTTP ${trace.status}.`
     });
-    const summary2 = summarizeFindings(findings);
+    const summary2 = summarizeFindings(findings, { fatal: true });
     return {
-      text: formatFindingsText(`Schema-validatie mislukt voor ${rawUrl}`, findings, summary2),
+      text: formatFindingsText(
+        `Schema Validation failed for ${rawUrl} (Schema-score: 0/100)`,
+        findings,
+        summary2
+      ),
       structuredContent: {
         tool: "validate_schema",
+        score: 0,
         url: rawUrl,
         finalUrl: trace.finalUrl,
         blockCount: 0,
+        nodeCount: 0,
+        hasGraph: false,
+        detectedTypes: [],
+        missingFields: [],
         schemas: [],
         summary: summary2,
         findings
@@ -68788,25 +69262,35 @@ async function runValidateSchema(rawUrl) {
     };
   }
   const $2 = load(trace.body);
-  const scripts = $2('script[type="application/ld+json"]');
-  const blockCount = scripts.length;
-  if (blockCount === 0) {
+  const scripts = $2("script[type]").filter(
+    (_, el) => ($2(el).attr("type") ?? "").toLowerCase().includes("application/ld+json")
+  ).toArray();
+  if (scripts.length === 0) {
     findings.push({
       id: "no-json-ld",
-      severity: "critical",
+      severity: "warning",
       category: "schema",
-      title: "Geen JSON-LD structured data gevonden",
-      detail: 'Er zijn geen <script type="application/ld+json">-blokken gevonden in de ruwe HTML.',
-      fixHint: "Voeg minimaal Organization, WebSite of Article/Product JSON-LD toe in <head> of SSR-output."
+      title: "No JSON-LD structured data found",
+      detail: 'No <script type="application/ld+json"> blocks found in the raw HTML.',
+      fixHint: "Add Schema.org JSON-LD (e.g. Organization, WebSite, Product, or Article) in <head>."
     });
-    const summary2 = summarizeFindings(findings);
+    const summary2 = summarizeFindings(findings, { fatal: true });
     return {
-      text: formatFindingsText(`Schema-validatie voor ${trace.finalUrl}`, findings, summary2),
+      text: formatFindingsText(
+        `Schema Validation: ${trace.finalUrl} (Schema-score: 0/100)`,
+        findings,
+        summary2
+      ),
       structuredContent: {
         tool: "validate_schema",
+        score: 0,
         url: rawUrl,
         finalUrl: trace.finalUrl,
         blockCount: 0,
+        nodeCount: 0,
+        hasGraph: false,
+        detectedTypes: [],
+        missingFields: [],
         schemas: [],
         summary: summary2,
         findings
@@ -68814,22 +69298,32 @@ async function runValidateSchema(rawUrl) {
     };
   }
   const schemas = [];
-  scripts.each((idx, el) => {
-    const raw = $2(el).html()?.trim() ?? "";
-    if (!raw) {
+  const detectedTypesSet = /* @__PURE__ */ new Set();
+  const allMissingSet = /* @__PURE__ */ new Set();
+  let hasGraph = false;
+  let globalIdx = 0;
+  let invalidBlockCount = 0;
+  scripts.forEach((el, blockIdx) => {
+    const rawJson = $2(el).text().trim();
+    if (!rawJson) {
+      invalidBlockCount++;
       findings.push({
-        id: `empty-json-ld-${idx}`,
+        id: `empty-jsonld-${blockIdx}`,
         severity: "critical",
         category: "schema",
-        title: `Leeg JSON-LD blok (#${idx + 1})`,
-        detail: 'Het <script type="application/ld+json">-blok bevat geen JSON.',
-        fixHint: "Vul het JSON-LD blok of verwijder de lege script-tag."
+        title: `JSON-LD block #${blockIdx + 1} is empty`,
+        detail: 'Empty <script type="application/ld+json"> tag.',
+        fixHint: "Remove the empty script tag or populate it with valid JSON-LD."
       });
       schemas.push({
-        index: idx + 1,
+        index: globalIdx++,
+        blockIndex: blockIdx,
+        nodeIndex: 0,
+        fromGraph: false,
         types: [],
         validJson: false,
         hasContext: false,
+        recognizedRule: false,
         missingRequired: [],
         missingRecommended: []
       });
@@ -68837,186 +69331,263 @@ async function runValidateSchema(rawUrl) {
     }
     let parsed;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(rawJson);
     } catch (err) {
+      invalidBlockCount++;
       findings.push({
-        id: `invalid-json-ld-${idx}`,
+        id: `invalid-json-ld-${blockIdx}`,
         severity: "critical",
         category: "schema",
-        title: `Ongeldige JSON in JSON-LD blok (#${idx + 1})`,
+        title: `JSON-LD block #${blockIdx + 1} has invalid JSON`,
         detail: err instanceof Error ? err.message : "JSON parse error",
-        fixHint: "Herstel de JSON-syntaxfout (bijv. ontbrekende komma of aanhalingsteken) in het JSON-LD blok."
+        fixHint: "Fix the JSON syntax error (trailing commas, unquoted keys, etc.)."
       });
       schemas.push({
-        index: idx + 1,
+        index: globalIdx++,
+        blockIndex: blockIdx,
+        nodeIndex: 0,
+        fromGraph: false,
         types: [],
         validJson: false,
         hasContext: false,
+        recognizedRule: false,
         missingRequired: [],
         missingRecommended: []
       });
       return;
     }
-    const nodes = unwrapNodes(parsed);
-    for (const node of nodes) {
-      const ctx = node["@context"];
-      const hasContext = typeof ctx === "string" ? ctx.toLowerCase().includes("schema.org") : Boolean(ctx);
+    const { nodes, emptyGraph, nonObjectRoot } = unwrapNodes(parsed);
+    if (emptyGraph) {
+      hasGraph = true;
+      invalidBlockCount++;
+      findings.push({
+        id: `empty-graph-${blockIdx}`,
+        severity: "warning",
+        category: "schema",
+        title: `JSON-LD block #${blockIdx + 1} has empty @graph`,
+        detail: "@graph is empty ([]).",
+        fixHint: "Populate @graph with Schema.org entities or remove the empty block."
+      });
+    }
+    if (nonObjectRoot && nodes.length === 0) {
+      invalidBlockCount++;
+      findings.push({
+        id: `non-object-jsonld-${blockIdx}`,
+        severity: "critical",
+        category: "schema",
+        title: `JSON-LD block #${blockIdx + 1} is not a JSON object`,
+        detail: "Expected an object or array of objects."
+      });
+    }
+    nodes.forEach(({ node, fromGraph }, nodeIdx) => {
+      if (fromGraph) hasGraph = true;
       const types = normalizeTypes(node["@type"]);
+      for (const t of types) detectedTypesSet.add(t);
+      const hasContext = isValidSchemaOrgContext(node["@context"]);
+      const missingReqSet = /* @__PURE__ */ new Set();
+      const missingRecSet = /* @__PURE__ */ new Set();
+      let recognizedRule = false;
+      for (const t of types) {
+        const rule = SCHEMA_RULES[t];
+        if (!rule) continue;
+        recognizedRule = true;
+        for (const req of rule.required) {
+          if (!hasValue(node[req])) missingReqSet.add(req);
+        }
+        for (const rec of rule.recommended) {
+          if (!hasValue(node[rec])) missingRecSet.add(rec);
+        }
+      }
+      checkNestedFields(node, types, missingReqSet, missingRecSet);
+      const missingReq = [...missingReqSet];
+      const missingRec = [...missingRecSet];
+      for (const f of [...missingReq, ...missingRec]) allMissingSet.add(f);
+      const item = {
+        index: globalIdx++,
+        blockIndex: blockIdx,
+        nodeIndex: nodeIdx,
+        fromGraph,
+        nodeId: typeof node["@id"] === "string" ? node["@id"] : void 0,
+        types,
+        validJson: true,
+        hasContext,
+        recognizedRule,
+        missingRequired: missingReq,
+        missingRecommended: missingRec
+      };
+      schemas.push(item);
+      const label = types.length > 0 ? types.join(", ") : "Unknown @type";
+      const idSuffix = `${blockIdx}-${nodeIdx}`;
       if (!hasContext) {
         findings.push({
-          id: `missing-context-${idx}-${types.join(",")}`,
-          severity: "critical",
+          id: `missing-context-${idSuffix}`,
+          severity: "warning",
           category: "schema",
-          title: `Ontbrekende @context in ${types[0] ?? `blok #${idx + 1}`}`,
-          detail: 'JSON-LD mist "@context": "https://schema.org".',
-          fixHint: 'Voeg "@context": "https://schema.org" toe aan het root-object.'
+          title: `${label}: missing or invalid @context`,
+          detail: 'Expected "@context": "https://schema.org" (or array/object containing schema.org).',
+          fixHint: 'Add "@context": "https://schema.org" to the JSON-LD object.'
         });
       }
       if (types.length === 0) {
         findings.push({
-          id: `missing-type-${idx}`,
+          id: `missing-type-${idSuffix}`,
           severity: "critical",
           category: "schema",
-          title: `Ontbrekend @type in JSON-LD blok (#${idx + 1})`,
-          detail: "Elk JSON-LD object moet een @type hebben.",
-          fixHint: 'Voeg "@type" toe (bijv. "Organization", "Article" of "Product").'
+          title: `JSON-LD node #${blockIdx + 1}.${nodeIdx + 1} missing @type`,
+          detail: "No @type property found.",
+          fixHint: 'Add "@type" (e.g. "Organization", "Article", "Product").'
         });
-      }
-      const missingRequired = [];
-      const missingRecommended = [];
-      for (const t of types) {
-        const rule = SCHEMA_RULES[t];
-        if (!rule) continue;
-        for (const reqField of rule.required) {
-          if (!hasValue(node[reqField])) {
-            missingRequired.push(reqField);
-          }
-        }
-        for (const recField of rule.recommended) {
-          if (!hasValue(node[recField])) {
-            missingRecommended.push(recField);
-          }
-        }
-        if (t === "Product") {
-          const hasOfferOrRating = hasValue(node["offers"]) || hasValue(node["aggregateRating"]) || hasValue(node["review"]);
-          if (!hasOfferOrRating) {
-            missingRequired.push("offers|aggregateRating|review");
-          }
-        }
-        if (t === "FAQPage" && Array.isArray(node["mainEntity"])) {
-          const invalidQ = node["mainEntity"].some(
-            (q) => !hasValue(q?.["name"]) || !hasValue(q?.["acceptedAnswer"]?.["text"])
-          );
-          if (invalidQ) {
-            missingRequired.push("mainEntity[].name/acceptedAnswer.text");
-          }
-        }
-        if (t === "BreadcrumbList" && Array.isArray(node["itemListElement"])) {
-          const invalidItem = node["itemListElement"].some(
-            (item) => item?.["position"] === void 0 || !hasValue(item?.["name"]) && !hasValue(item?.["item"])
-          );
-          if (invalidItem) {
-            missingRequired.push("itemListElement[].position/name");
-          }
-        }
-      }
-      if (missingRequired.length > 0) {
+      } else if (missingReq.length > 0) {
         findings.push({
-          id: `schema-req-${idx}-${types.join(",")}`,
+          id: `missing-required-${idSuffix}`,
           severity: "critical",
           category: "schema",
-          title: `${types.join(", ") || "Schema"} mist verplichte velden`,
-          detail: `Ontbrekend/leeg: ${missingRequired.join(", ")}.`,
-          fixHint: `Vul ${missingRequired.join(", ")} in voor ${types.join(", ")} JSON-LD.`
+          title: `${label}: missing required field(s)`,
+          detail: `Missing: ${missingReq.join(", ")}`,
+          fixHint: `Add ${missingReq.join(", ")} to the ${label} JSON-LD.`
         });
-      } else if (missingRecommended.length > 0) {
+      } else if (missingRec.length > 0) {
         findings.push({
-          id: `schema-rec-${idx}-${types.join(",")}`,
+          id: `missing-recommended-${idSuffix}`,
           severity: "warning",
           category: "schema",
-          title: `${types.join(", ")} mist aanbevolen velden`,
-          detail: `Aanbevolen: ${missingRecommended.join(", ")}.`,
-          fixHint: `Voeg ${missingRecommended.join(", ")} toe voor rijkere zoekresultaten.`
+          title: `${label}: missing recommended field(s)`,
+          detail: `Missing: ${missingRec.join(", ")}`,
+          fixHint: `Consider adding ${missingRec.join(", ")} for richer search snippets.`
         });
-      } else if (hasContext && types.length > 0) {
+      } else if (recognizedRule) {
         findings.push({
-          id: `schema-ok-${idx}-${types.join(",")}`,
+          id: `schema-ok-${idSuffix}`,
           severity: "pass",
           category: "schema",
-          title: `${types.join(", ")} geldig`,
-          detail: "Alle verplichte en aanbevolen kernvelden zijn aanwezig."
+          title: `${label} valid`,
+          detail: "All required and recommended fields are present."
+        });
+      } else {
+        findings.push({
+          id: `schema-unrecognized-${idSuffix}`,
+          severity: "pass",
+          category: "schema",
+          title: `${label} parsed (no built-in rule)`,
+          detail: "Valid JSON-LD syntax; no specific field rule defined for this @type."
         });
       }
-      schemas.push({
-        index: idx + 1,
-        types,
-        validJson: true,
-        hasContext,
-        missingRequired,
-        missingRecommended
-      });
-    }
+    });
   });
+  const validNodes = schemas.filter((s) => s.validJson && s.types.length > 0);
+  let score = 0;
+  if (validNodes.length > 0) {
+    let rawScore = 100;
+    rawScore -= invalidBlockCount * 25;
+    for (const s of schemas) {
+      if (!s.validJson) continue;
+      if (!s.hasContext) rawScore -= 10;
+      if (s.types.length === 0) rawScore -= 20;
+      rawScore -= s.missingRequired.length * 15;
+      rawScore -= s.missingRecommended.length * 5;
+    }
+    score = clampScore(rawScore);
+  }
   const summary = summarizeFindings(findings);
-  const structuredContent = {
-    tool: "validate_schema",
-    url: rawUrl,
-    finalUrl: trace.finalUrl,
-    blockCount,
-    schemas,
-    summary,
-    findings
-  };
+  summary.score = score;
   return {
     text: formatFindingsText(
-      `Schema-validatie voor ${trace.finalUrl} (${blockCount} blok(ken))`,
+      `Schema Validation: ${trace.finalUrl} (${scripts.length} block(s), ${schemas.length} node(s), Schema-score: ${score}/100)`,
       findings,
       summary
     ),
-    structuredContent
+    structuredContent: {
+      tool: "validate_schema",
+      score,
+      url: rawUrl,
+      finalUrl: trace.finalUrl,
+      blockCount: scripts.length,
+      nodeCount: schemas.length,
+      hasGraph,
+      detectedTypes: [...detectedTypesSet],
+      missingFields: [...allMissingSet],
+      schemas,
+      summary,
+      findings
+    }
   };
 }
 
 // src/server/tools/checkAssets.ts
 var MAX_HEAD_REQUESTS = 25;
-var IMAGE_SIZE_LIMIT_BYTES = 150 * 1024;
-var SCRIPT_SIZE_LIMIT_BYTES = 250 * 1024;
-async function runPool(items, concurrency, fn) {
+var CONCURRENCY = 6;
+var RESERVED_SCRIPT_SLOTS = 8;
+function extractFilename(rawUrl) {
+  if (rawUrl.startsWith("data:")) return "data-uri";
+  try {
+    const u = new URL(rawUrl);
+    const parts = u.pathname.split("/").filter(Boolean);
+    return parts[parts.length - 1] || u.hostname;
+  } catch {
+    return rawUrl.slice(0, 48);
+  }
+}
+function toKb(bytes) {
+  if (bytes === null || !Number.isFinite(bytes)) return null;
+  return Number((bytes / 1024).toFixed(1));
+}
+function formatSize(bytes) {
+  if (bytes === null) return "unknown KB";
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+async function runPool(items, concurrency, worker) {
   const results = new Array(items.length);
-  let idx = 0;
+  let nextIdx = 0;
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (idx < items.length) {
-      const current = idx++;
-      results[current] = await fn(items[current]);
+    while (nextIdx < items.length) {
+      const i = nextIdx++;
+      results[i] = await worker(items[i]);
     }
   });
   await Promise.all(workers);
   return results;
 }
-async function runCheckAssets(rawUrl) {
+function parseContentRangeTotal(header) {
+  if (!header) return null;
+  const m = header.match(/\/(\d+)$/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+async function runCheckAssets(rawUrl, opts) {
+  const pageTimeoutMs = opts?.timeoutMs ?? 8e3;
+  const assetTimeoutMs = opts?.timeoutMs ?? 2500;
   const trace = await fetchWithTrace(rawUrl, {
-    timeoutMs: 8e3,
+    timeoutMs: pageTimeoutMs,
     maxBodyBytes: 2 * 1024 * 1024
   });
   const findings = [];
-  if (trace.error) {
+  if (trace.error || trace.status >= 400) {
     findings.push({
       id: "assets-fetch-error",
       severity: "critical",
       category: "assets",
-      title: `Kan pagina niet ophalen (${trace.error.code})`,
-      detail: trace.error.message
+      title: trace.error ? `Could not fetch page (${trace.error.code})` : `HTTP ${trace.status}`,
+      detail: trace.error?.message ?? `Page returned HTTP ${trace.status}.`
     });
-    const summary2 = summarizeFindings(findings);
+    const summary2 = summarizeFindings(findings, { fatal: true });
     return {
-      text: formatFindingsText(`Asset-check mislukt voor ${rawUrl}`, findings, summary2),
+      text: formatFindingsText(`Asset Check failed for ${rawUrl}`, findings, summary2),
       structuredContent: {
         tool: "check_assets",
+        score: 0,
         url: rawUrl,
         finalUrl: trace.finalUrl,
         totalImages: 0,
         totalScripts: 0,
         checkedCount: 0,
+        totalImageKb: 0,
+        totalScriptKb: 0,
+        totalAssetKb: 0,
+        oversizedAssets: [],
+        renderBlockingFiles: [],
+        missingAltFiles: [],
+        missingDimensionFiles: [],
         assets: [],
         summary: summary2,
         findings
@@ -69025,226 +69596,308 @@ async function runCheckAssets(rawUrl) {
   }
   const $2 = load(trace.body);
   const baseUrl = trace.finalUrl;
-  const imgEls = $2("img").toArray();
-  const scriptEls = $2("script[src]").toArray();
-  let missingAltCount = 0;
-  let missingDimCount = 0;
-  let renderBlockingScripts = 0;
-  const pendingMap = /* @__PURE__ */ new Map();
-  for (const el of imgEls) {
-    const $el = $2(el);
-    const src = ($el.attr("src") ?? "").trim();
-    const alt = $el.attr("alt");
-    const hasWidth = Boolean($el.attr("width"));
-    const hasHeight = Boolean($el.attr("height"));
-    const hasDimensions = hasWidth && hasHeight;
+  const imageCandidates = [];
+  const scriptCandidates = [];
+  const seenUrls = /* @__PURE__ */ new Set();
+  const missingAltFiles = [];
+  const missingDimensionFiles = [];
+  let dataUriLargeCount = 0;
+  $2("img").each((_, el) => {
+    const src = ($2(el).attr("src") ?? "").trim();
+    if (!src) return;
+    if (src.startsWith("data:")) {
+      if (src.length > 50 * 1024) dataUriLargeCount++;
+      return;
+    }
+    let resolved;
+    try {
+      resolved = new URL(src, baseUrl).toString();
+    } catch {
+      return;
+    }
+    const filename = extractFilename(resolved);
+    const alt = $2(el).attr("alt");
+    const hasDimensions = Boolean($2(el).attr("width")) && Boolean($2(el).attr("height"));
     if (alt === void 0 || alt.trim() === "") {
-      missingAltCount++;
+      missingAltFiles.push(filename);
     }
     if (!hasDimensions) {
-      missingDimCount++;
+      missingDimensionFiles.push(filename);
     }
-    if (!src) continue;
-    if (src.startsWith("data:")) {
-      const approxBytes = Math.round(src.length * 3 / 4);
-      if (approxBytes > 50 * 1024) {
-        findings.push({
-          id: `inline-data-img-${pendingMap.size}`,
-          severity: "warning",
-          category: "assets",
-          title: `Grote inline data-URI afbeelding (~${Math.round(approxBytes / 1024)} KB)`,
-          detail: "Inline base64-afbeeldingen vergroten de initi\xEBle HTML.",
-          fixHint: "Verplaats grote inline afbeeldingen naar statische WebP/AVIF-bestanden."
-        });
-      }
-      continue;
-    }
+    if (seenUrls.has(resolved)) return;
+    seenUrls.add(resolved);
+    imageCandidates.push({
+      kind: "image",
+      url: resolved,
+      filename,
+      alt: alt ?? "",
+      hasDimensions
+    });
+  });
+  $2("script[src]").each((_, el) => {
+    const src = ($2(el).attr("src") ?? "").trim();
+    if (!src || src.startsWith("data:")) return;
+    let resolved;
     try {
-      const resolved = new URL(src, baseUrl).toString();
-      if (!pendingMap.has(resolved) && pendingMap.size < MAX_HEAD_REQUESTS) {
-        pendingMap.set(resolved, {
-          kind: "image",
-          url: resolved,
-          alt: alt ?? "",
-          hasDimensions
-        });
-      }
+      resolved = new URL(src, baseUrl).toString();
     } catch {
+      return;
     }
-  }
-  for (const el of scriptEls) {
-    const $el = $2(el);
-    const src = ($el.attr("src") ?? "").trim();
-    if (!src) continue;
-    const inHead = $el.closest("head").length > 0;
-    const isAsync2 = $el.attr("async") !== void 0;
-    const isDefer = $el.attr("defer") !== void 0;
-    const isModule = ($el.attr("type") ?? "").toLowerCase() === "module";
-    const renderBlocking = inHead && !isAsync2 && !isDefer && !isModule;
-    if (renderBlocking) {
-      renderBlockingScripts++;
-    }
-    try {
-      const resolved = new URL(src, baseUrl).toString();
-      if (!pendingMap.has(resolved) && pendingMap.size < MAX_HEAD_REQUESTS) {
-        pendingMap.set(resolved, {
-          kind: "script",
-          url: resolved,
-          renderBlocking
-        });
-      }
-    } catch {
-    }
-  }
-  if (missingAltCount > 0) {
+    if (seenUrls.has(resolved)) return;
+    seenUrls.add(resolved);
+    const inHead = $2(el).closest("head").length > 0;
+    const isAsyncOrDefer = $2(el).attr("async") !== void 0 || $2(el).attr("defer") !== void 0;
+    const isModule = ($2(el).attr("type") ?? "").toLowerCase() === "module";
+    const renderBlocking = inHead && !isAsyncOrDefer && !isModule;
+    scriptCandidates.push({
+      kind: "script",
+      url: resolved,
+      filename: extractFilename(resolved),
+      renderBlocking
+    });
+  });
+  const scriptQuota = Math.min(scriptCandidates.length, RESERVED_SCRIPT_SLOTS);
+  const imageQuota = Math.min(imageCandidates.length, MAX_HEAD_REQUESTS - scriptQuota);
+  const remainingForScripts = Math.max(
+    0,
+    MAX_HEAD_REQUESTS - imageQuota - scriptQuota
+  );
+  const finalScriptCount = Math.min(
+    scriptCandidates.length,
+    scriptQuota + remainingForScripts
+  );
+  const toCheck = [
+    ...imageCandidates.slice(0, imageQuota),
+    ...scriptCandidates.slice(0, finalScriptCount)
+  ];
+  if (missingAltFiles.length > 0) {
     findings.push({
       id: "missing-alt",
-      severity: "critical",
+      severity: "warning",
       category: "assets",
-      title: `${missingAltCount} afbeelding(en) zonder alt-tekst`,
-      detail: "Ontbrekende alt-attributen schaden toegankelijkheid en beeld-SEO.",
-      fixHint: 'Voeg een beschrijvend alt="..." attribuut toe aan elke <img>-tag (of alt="" voor puur decoratieve iconen).'
-    });
-  } else if (imgEls.length > 0) {
-    findings.push({
-      id: "alt-ok",
-      severity: "pass",
-      category: "assets",
-      title: "Alle afbeeldingen hebben alt-tekst",
-      detail: `${imgEls.length} <img>-tag(s) gecontroleerd.`
+      title: `${missingAltFiles.length} image(s) missing alt text`,
+      detail: `Files: ${missingAltFiles.slice(0, 6).join(", ")}${missingAltFiles.length > 6 ? "..." : ""}`,
+      fixHint: "Add descriptive alt attributes to <img> elements for accessibility and image SEO."
     });
   }
-  if (missingDimCount > 0) {
+  if (missingDimensionFiles.length > 0) {
     findings.push({
       id: "missing-dimensions",
       severity: "warning",
       category: "assets",
-      title: `${missingDimCount} afbeelding(en) zonder width/height`,
-      detail: "Kan Cumulative Layout Shift (CLS) veroorzaken tijdens het laden.",
-      fixHint: "Voeg expliciete width en height attributen toe aan <img>-tags."
+      title: `${missingDimensionFiles.length} image(s) missing width/height`,
+      detail: `CLS risk on: ${missingDimensionFiles.slice(0, 6).join(", ")}${missingDimensionFiles.length > 6 ? "..." : ""}`,
+      fixHint: "Specify width and height attributes on <img> elements to prevent layout shift."
     });
   }
-  if (renderBlockingScripts > 0) {
+  if (dataUriLargeCount > 0) {
     findings.push({
-      id: "render-blocking-scripts",
+      id: "large-data-uri",
       severity: "warning",
       category: "assets",
-      title: `${renderBlockingScripts} render-blocking script(s) in <head>`,
-      detail: "Scripts zonder defer, async of type='module' vertragen First Contentful Paint.",
-      fixHint: "Voeg defer of async toe aan externe <script>-tags in <head>."
+      title: `${dataUriLargeCount} large inline data: URI image(s) (>50 KB)`,
+      detail: "Large base64 images bloat the initial HTML payload.",
+      fixHint: "Serve large images as external WebP/AVIF files instead of inline data: URIs."
     });
   }
-  const pendingList = Array.from(pendingMap.values());
-  const assets = await runPool(pendingList, 6, async (item) => {
-    const head = await fetchWithTrace(item.url, {
+  const assets = await runPool(toCheck, CONCURRENCY, async (item) => {
+    const res = await fetchWithTrace(item.url, {
       method: "HEAD",
-      timeoutMs: 2500,
-      skipBody: true
+      skipBody: true,
+      timeoutMs: assetTimeoutMs,
+      maxRedirects: 5
     });
-    const headBlocked = head.status === 405 || head.status === 501;
-    const lenHeader = head.headers["content-length"];
-    const bytes = lenHeader && /^\d+$/.test(lenHeader) ? Number(lenHeader) : null;
-    const contentType = (head.headers["content-type"] ?? "").split(";")[0].trim();
-    if (head.error) {
-      findings.push({
-        id: `asset-err-${item.url}`,
-        severity: "warning",
-        category: "assets",
-        title: `Asset check timeout/fout (${head.error.code})`,
-        detail: item.url
+    const headBlocked = res.status === 405 || res.status === 501;
+    const lenHeader = res.headers["content-length"];
+    let bytes = lenHeader && /^\d+$/.test(lenHeader) ? Number(lenHeader) : null;
+    let status = res.status;
+    let contentType = res.headers["content-type"] ?? "";
+    if (headBlocked || status > 0 && status < 400 && bytes === null) {
+      const rangeRes = await fetchWithTrace(item.url, {
+        method: "GET",
+        skipBody: true,
+        timeoutMs: assetTimeoutMs,
+        maxRedirects: 5,
+        headers: { range: "bytes=0-0" }
       });
-    } else if (!headBlocked && head.status >= 400) {
-      findings.push({
-        id: `asset-broken-${item.url}`,
-        severity: "critical",
-        category: "assets",
-        title: `Kapotte asset (HTTP ${head.status})`,
-        detail: item.url,
-        fixHint: `Herstel of verwijder de verwijzing naar ${item.url}.`
-      });
-    } else if (item.kind === "image") {
-      if (bytes !== null && bytes > IMAGE_SIZE_LIMIT_BYTES) {
-        findings.push({
-          id: `large-img-${item.url}`,
-          severity: "critical",
-          category: "assets",
-          title: `Grote afbeelding (${Math.round(bytes / 1024)} KB > 150 KB)`,
-          detail: item.url,
-          fixHint: `Comprimeer ${item.url} en converteer naar WebP of AVIF.`
-        });
+      if (rangeRes.status > 0 && rangeRes.status < 400) {
+        status = rangeRes.status === 206 ? 200 : rangeRes.status;
+        contentType = rangeRes.headers["content-type"] || contentType;
+        const rangeTotal = parseContentRangeTotal(rangeRes.headers["content-range"]);
+        if (rangeTotal !== null) {
+          bytes = rangeTotal;
+        } else if (rangeRes.headers["content-length"] && /^\d+$/.test(rangeRes.headers["content-length"])) {
+          bytes = Number(rangeRes.headers["content-length"]);
+        }
       }
-      const lowerUrl = item.url.toLowerCase();
-      const isLegacyFormat = contentType === "image/png" || contentType === "image/jpeg" || contentType === "image/bmp" || /\.(png|jpe?g|bmp)(\?|$)/i.test(lowerUrl);
-      if (isLegacyFormat && (bytes === null || bytes > 30 * 1024)) {
-        findings.push({
-          id: `legacy-img-${item.url}`,
-          severity: "warning",
-          category: "assets",
-          title: "Ongecomprimeerd/legacy afbeeldingsformaat (PNG/JPG)",
-          detail: `${item.url}${bytes ? ` (${Math.round(bytes / 1024)} KB)` : ""}`,
-          fixHint: "Converteer naar WebP of AVIF voor 30-70% kleinere bestandsgrootte."
+      if (bytes === null && status > 0 && status < 400) {
+        const getRes = await fetchWithTrace(item.url, {
+          method: "GET",
+          countBytesOnly: true,
+          maxBodyBytes: 512 * 1024,
+          timeoutMs: assetTimeoutMs,
+          maxRedirects: 5
         });
+        if (getRes.status > 0 && getRes.status < 400) {
+          status = getRes.status;
+          contentType = getRes.headers["content-type"] || contentType;
+          bytes = getRes.bodyBytes;
+        }
       }
-    } else if (item.kind === "script" && bytes !== null && bytes > SCRIPT_SIZE_LIMIT_BYTES) {
-      findings.push({
-        id: `large-script-${item.url}`,
-        severity: "warning",
-        category: "assets",
-        title: `Groot extern script (${Math.round(bytes / 1024)} KB)`,
-        detail: item.url,
-        fixHint: "Splits grote JS-bundels op (code-splitting) of laad ze lazy."
-      });
     }
     return {
       kind: item.kind,
       url: item.url,
-      status: head.status,
+      filename: item.filename,
+      status,
       contentType,
       bytes,
-      headBlocked,
+      sizeKb: toKb(bytes),
+      ...headBlocked ? { headBlocked: true } : {},
       alt: item.alt,
       hasDimensions: item.hasDimensions,
       renderBlocking: item.renderBlocking
     };
   });
-  if (findings.length === 0) {
+  const renderBlockingAssets = assets.filter((a) => a.renderBlocking);
+  const renderBlockingFiles = renderBlockingAssets.map(
+    (a) => `${a.filename} (${formatSize(a.bytes)})`
+  );
+  if (renderBlockingAssets.length > 0) {
     findings.push({
-      id: "assets-none",
-      severity: "pass",
+      id: "render-blocking-scripts",
+      severity: "warning",
       category: "assets",
-      title: "Geen asset-problemen gevonden",
-      detail: `${imgEls.length} afbeelding(en) en ${scriptEls.length} script(s) gecontroleerd.`
+      title: `${renderBlockingAssets.length} render-blocking <script> in <head>`,
+      detail: `Files: ${renderBlockingFiles.join(", ")}`,
+      fixHint: 'Add defer, async, or type="module" to <head> scripts.'
     });
   }
+  let brokenCount = 0;
+  let largeImgCount = 0;
+  let legacyImgCount = 0;
+  let largeScriptCount = 0;
+  const oversizedAssets = [];
+  for (const a of assets) {
+    if (a.status >= 400 || a.status === 0) {
+      if (a.headBlocked) continue;
+      brokenCount++;
+      findings.push({
+        id: `asset-broken-${brokenCount}`,
+        severity: "critical",
+        category: "assets",
+        title: `Broken ${a.kind}: ${a.filename} (HTTP ${a.status})`,
+        detail: a.url,
+        fixHint: "Fix the broken asset URL or remove the reference."
+      });
+      continue;
+    }
+    if (a.kind === "image" && a.bytes !== null) {
+      if (a.bytes > 150 * 1024) {
+        largeImgCount++;
+        oversizedAssets.push(`${a.filename} (${formatSize(a.bytes)})`);
+        findings.push({
+          id: `large-img-${largeImgCount}`,
+          severity: "warning",
+          category: "assets",
+          title: `Large image: ${a.filename} (${formatSize(a.bytes)})`,
+          detail: a.url,
+          fixHint: "Compress and convert to WebP/AVIF (<150 KB)."
+        });
+      }
+      const isLegacy = /image\/(png|jpeg|jpg|bmp)/i.test(a.contentType);
+      if (isLegacy && a.bytes > 30 * 1024) {
+        legacyImgCount++;
+        findings.push({
+          id: `legacy-img-${legacyImgCount}`,
+          severity: "warning",
+          category: "assets",
+          title: `Legacy image format: ${a.filename} (${formatSize(a.bytes)})`,
+          detail: `${a.contentType} -> ${a.url}`,
+          fixHint: "Convert PNG/JPEG assets to WebP or AVIF for smaller payloads."
+        });
+      }
+    }
+    if (a.kind === "script" && a.bytes !== null && a.bytes > 250 * 1024) {
+      largeScriptCount++;
+      oversizedAssets.push(`${a.filename} (${formatSize(a.bytes)})`);
+      findings.push({
+        id: `large-script-${largeScriptCount}`,
+        severity: "warning",
+        category: "assets",
+        title: `Large JS bundle: ${a.filename} (${formatSize(a.bytes)})`,
+        detail: a.url,
+        fixHint: "Split bundles (code-splitting / dynamic import) and remove unused dependencies."
+      });
+    }
+  }
+  if (findings.length === 0) {
+    findings.push({
+      id: "assets-ok",
+      severity: "pass",
+      category: "assets",
+      title: `All ${assets.length} checked assets are healthy`,
+      detail: "No broken assets, oversized images, or render-blocking scripts detected."
+    });
+  }
+  const totalImageKb = Number(
+    assets.filter((a) => a.kind === "image" && a.bytes !== null).reduce((sum, a) => sum + (a.bytes ?? 0) / 1024, 0).toFixed(1)
+  );
+  const totalScriptKb = Number(
+    assets.filter((a) => a.kind === "script" && a.bytes !== null).reduce((sum, a) => sum + (a.bytes ?? 0) / 1024, 0).toFixed(1)
+  );
+  const totalAssetKb = Number((totalImageKb + totalScriptKb).toFixed(1));
+  const score = clampScore(
+    100 - brokenCount * 20 - largeImgCount * 8 - largeScriptCount * 10 - legacyImgCount * 4 - renderBlockingAssets.length * 7 - Math.min(15, missingAltFiles.length * 3) - Math.min(15, missingDimensionFiles.length * 3) - dataUriLargeCount * 6
+  );
   const summary = summarizeFindings(findings);
-  const structuredContent = {
-    tool: "check_assets",
-    url: rawUrl,
-    finalUrl: trace.finalUrl,
-    totalImages: imgEls.length,
-    totalScripts: scriptEls.length,
-    checkedCount: assets.length,
-    assets,
-    summary,
-    findings
-  };
+  summary.score = score;
   return {
     text: formatFindingsText(
-      `Asset-check voor ${trace.finalUrl} (${imgEls.length} img, ${scriptEls.length} script)`,
+      `Assets & Performance: ${trace.finalUrl} (${imageCandidates.length} images, ${scriptCandidates.length} scripts, ${totalAssetKb} KB total, Score: ${score}/100)`,
       findings,
       summary
     ),
-    structuredContent
+    structuredContent: {
+      tool: "check_assets",
+      score,
+      url: rawUrl,
+      finalUrl: trace.finalUrl,
+      totalImages: imageCandidates.length,
+      totalScripts: scriptCandidates.length,
+      checkedCount: assets.length,
+      totalImageKb,
+      totalScriptKb,
+      totalAssetKb,
+      oversizedAssets,
+      renderBlockingFiles,
+      missingAltFiles,
+      missingDimensionFiles,
+      assets,
+      summary,
+      findings
+    }
   };
 }
 
 // src/server/index.ts
 var APP_URI = "ui://crawl-lens/app.html";
 var __dirname = path.dirname(fileURLToPath(import.meta.url));
+var UI_CSP = {
+  connectDomains: [],
+  resourceDomains: [],
+  frameDomains: []
+};
+var TOOL_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true
+};
 var FALLBACK_UI_HTML = `<!doctype html>
-<html lang="nl">
+<html lang="en">
 <head><meta charset="utf-8"><title>Crawl Lens</title></head>
-<body><p>Crawl Lens UI nog niet gebouwd. Draai <code>npm run build:ui</code>.</p></body>
+<body><p>Crawl Lens UI not built yet. Run <code>npm run build:ui</code>.</p></body>
 </html>`;
 function loadUiHtml() {
   const overridePath = process.env.CRAWL_LENS_UI_HTML;
@@ -69257,17 +69910,18 @@ function loadUiHtml() {
 }
 var server = new McpServer({
   name: "crawl-lens",
-  version: "0.1.0"
+  version: "0.2.0"
 });
 server.registerResource(
   "crawl-lens-ui",
   APP_URI,
   {
-    description: "Crawl Lens interactieve SEO, GEO, Schema & Asset audit UI",
+    description: "Crawl Lens interactive SEO, GEO, Schema & Asset audit UI",
     mimeType: "text/html;profile=mcp-app",
     _meta: {
       ui: {
-        prefersBorder: false
+        prefersBorder: false,
+        csp: UI_CSP
       }
     }
   },
@@ -69276,92 +69930,130 @@ server.registerResource(
       {
         uri: APP_URI,
         mimeType: "text/html;profile=mcp-app",
-        text: loadUiHtml()
+        text: loadUiHtml(),
+        _meta: {
+          ui: {
+            prefersBorder: false,
+            csp: UI_CSP
+          }
+        }
       }
     ]
   })
 );
+function formatToolError(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{ type: "text", text: `Error: ${message}` }]
+  };
+}
 server.registerTool(
   "scan_page",
   {
     title: "Scan Page (SEO & SSR)",
-    description: "Controleert HTTP-status, redirect-keten, TTFB, title, meta description, canonical, robots/X-Robots-Tag, H1, Open Graph en SSR vs lege client-side SPA.",
+    description: "Scan a URL (localhost or live) for raw-HTML SEO metadata, canonical, robots/noindex, TTFB, redirect chain, and SSR vs client-side SPA hydration. Omit url to open the interactive Crawl Lens UI.",
     inputSchema: {
-      url: external_exports.string().optional().describe("De URL om te scannen (bijv. http://localhost:3000 of https://example.com).")
+      url: external_exports.string().optional().describe("Target URL (e.g. http://localhost:3000 or https://example.com).")
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
-      "com.google.antigravity/ui": {
-        entrypoints: [{ type: "aux_pane", title: "Crawl Lens" }]
+      ui: {
+        resourceUri: APP_URI
       }
     }
   },
   async ({ url }) => {
-    const res = await runScanPage(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent
-    };
+    try {
+      const res = await runScanPage(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 server.registerTool(
   "check_ai_bots",
   {
     title: "Check AI Bots & GEO",
-    description: "Controleert /robots.txt, /llms.txt en voert live HTTP-probes uit als GPTBot, OAI-SearchBot, ClaudeBot, PerplexityBot en Googlebot.",
+    description: "Check /robots.txt, /llms.txt, and WAF/HTTP access for AI search & training crawlers (OAI-SearchBot, PerplexityBot, Claude-SearchBot, ChatGPT-User, GPTBot, ClaudeBot, Google-Extended, Googlebot) with a 0-100 GEO score.",
     inputSchema: {
-      url: external_exports.string().describe("De URL om te controleren voor AI-crawlers.")
+      url: external_exports.string().describe("Target URL (e.g. http://localhost:3000 or https://example.com).")
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] }
+      ui: {
+        resourceUri: APP_URI
+      }
     }
   },
   async ({ url }) => {
-    const res = await runCheckAiBots(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent
-    };
+    try {
+      const res = await runCheckAiBots(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 server.registerTool(
   "validate_schema",
   {
-    title: "Validate JSON-LD Schema",
-    description: "Extraheert alle application/ld+json-blokken, controleert JSON-syntax en verifieert kernvelden voor Organization, LocalBusiness, Article, Product, FAQPage en BreadcrumbList.",
+    title: "Validate Schema (JSON-LD)",
+    description: "Parse and validate all JSON-LD <script type='application/ld+json'> blocks (including @graph) for Schema.org @context, @type, and required/recommended fields with a 0-100 score.",
     inputSchema: {
-      url: external_exports.string().describe("De URL waarvan de JSON-LD structured data gevalideerd wordt.")
+      url: external_exports.string().describe("Target URL (e.g. http://localhost:3000 or https://example.com).")
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] }
+      ui: {
+        resourceUri: APP_URI
+      }
     }
   },
   async ({ url }) => {
-    const res = await runValidateSchema(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent
-    };
+    try {
+      const res = await runValidateSchema(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 server.registerTool(
   "check_assets",
   {
-    title: "Check Images & Scripts",
-    description: "Inspecteert <img>-tags (alt, width/height, formaat, bestandsgrootte >150 KB) en externe scripts via max 25 HEAD-requests.",
+    title: "Check Assets & Performance",
+    description: "Inspect images and scripts on a page for broken URLs, large payloads (>150 KB images, >250 KB JS), legacy formats, missing alt/dimensions, and render-blocking <head> scripts.",
     inputSchema: {
-      url: external_exports.string().describe("De URL waarvan afbeeldingen en scripts gecontroleerd worden.")
+      url: external_exports.string().describe("Target URL (e.g. http://localhost:3000 or https://example.com).")
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] }
+      ui: {
+        resourceUri: APP_URI
+      }
     }
   },
   async ({ url }) => {
-    const res = await runCheckAssets(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent
-    };
+    try {
+      const res = await runCheckAssets(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 async function main() {
@@ -69369,7 +70061,7 @@ async function main() {
   await server.connect(transport);
 }
 main().catch((err) => {
-  console.error("Crawl Lens MCP server error:", err);
+  console.error("Crawl Lens server error:", err);
   process.exit(1);
 });
 /*! Bundled license information:

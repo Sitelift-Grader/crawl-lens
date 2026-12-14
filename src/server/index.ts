@@ -12,10 +12,23 @@ import { runCheckAssets } from "./tools/checkAssets.js";
 const APP_URI = "ui://crawl-lens/app.html";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const UI_CSP = {
+  connectDomains: [] as string[],
+  resourceDomains: [] as string[],
+  frameDomains: [] as string[],
+};
+
+const TOOL_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+};
+
 const FALLBACK_UI_HTML = `<!doctype html>
-<html lang="nl">
+<html lang="en">
 <head><meta charset="utf-8"><title>Crawl Lens</title></head>
-<body><p>Crawl Lens UI nog niet gebouwd. Draai <code>npm run build:ui</code>.</p></body>
+<body><p>Crawl Lens UI not built yet. Run <code>npm run build:ui</code>.</p></body>
 </html>`;
 
 function loadUiHtml(): string {
@@ -32,18 +45,19 @@ function loadUiHtml(): string {
 
 const server = new McpServer({
   name: "crawl-lens",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
 server.registerResource(
   "crawl-lens-ui",
   APP_URI,
   {
-    description: "Crawl Lens interactieve SEO, GEO, Schema & Asset audit UI",
+    description: "Crawl Lens interactive SEO, GEO, Schema & Asset audit UI",
     mimeType: "text/html;profile=mcp-app",
     _meta: {
       ui: {
         prefersBorder: false,
+        csp: UI_CSP,
       },
     },
   },
@@ -53,36 +67,54 @@ server.registerResource(
         uri: APP_URI,
         mimeType: "text/html;profile=mcp-app",
         text: loadUiHtml(),
+        _meta: {
+          ui: {
+            prefersBorder: false,
+            csp: UI_CSP,
+          },
+        },
       },
     ],
   })
 );
+
+function formatToolError(err: unknown) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true,
+    content: [{ type: "text" as const, text: `Error: ${message}` }],
+  };
+}
 
 server.registerTool(
   "scan_page",
   {
     title: "Scan Page (SEO & SSR)",
     description:
-      "Controleert HTTP-status, redirect-keten, TTFB, title, meta description, canonical, robots/X-Robots-Tag, H1, Open Graph en SSR vs lege client-side SPA.",
+      "Scan a URL (localhost or live) for raw-HTML SEO metadata, canonical, robots/noindex, TTFB, redirect chain, and SSR vs client-side SPA hydration. Omit url to open the interactive Crawl Lens UI.",
     inputSchema: {
       url: z
         .string()
         .optional()
-        .describe("De URL om te scannen (bijv. http://localhost:3000 of https://example.com)."),
+        .describe("Target URL (e.g. http://localhost:3000 or https://example.com)."),
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
-      "com.google.antigravity/ui": {
-        entrypoints: [{ type: "aux_pane", title: "Crawl Lens" }],
+      ui: {
+        resourceUri: APP_URI,
       },
     },
   },
   async ({ url }) => {
-    const res = await runScanPage(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent as unknown as Record<string, unknown>,
-    };
+    try {
+      const res = await runScanPage(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 
@@ -91,64 +123,91 @@ server.registerTool(
   {
     title: "Check AI Bots & GEO",
     description:
-      "Controleert /robots.txt, /llms.txt en voert live HTTP-probes uit als GPTBot, OAI-SearchBot, ClaudeBot, PerplexityBot en Googlebot.",
+      "Check /robots.txt, /llms.txt, and WAF/HTTP access for AI search & training crawlers (OAI-SearchBot, PerplexityBot, Claude-SearchBot, ChatGPT-User, GPTBot, ClaudeBot, Google-Extended, Googlebot) with a 0-100 GEO score.",
     inputSchema: {
-      url: z.string().describe("De URL om te controleren voor AI-crawlers."),
+      url: z
+        .string()
+        .describe("Target URL (e.g. http://localhost:3000 or https://example.com)."),
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
+      ui: {
+        resourceUri: APP_URI,
+      },
     },
   },
   async ({ url }) => {
-    const res = await runCheckAiBots(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent as unknown as Record<string, unknown>,
-    };
+    try {
+      const res = await runCheckAiBots(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 
 server.registerTool(
   "validate_schema",
   {
-    title: "Validate JSON-LD Schema",
+    title: "Validate Schema (JSON-LD)",
     description:
-      "Extraheert alle application/ld+json-blokken, controleert JSON-syntax en verifieert kernvelden voor Organization, LocalBusiness, Article, Product, FAQPage en BreadcrumbList.",
+      "Parse and validate all JSON-LD <script type='application/ld+json'> blocks (including @graph) for Schema.org @context, @type, and required/recommended fields with a 0-100 score.",
     inputSchema: {
-      url: z.string().describe("De URL waarvan de JSON-LD structured data gevalideerd wordt."),
+      url: z
+        .string()
+        .describe("Target URL (e.g. http://localhost:3000 or https://example.com)."),
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
+      ui: {
+        resourceUri: APP_URI,
+      },
     },
   },
   async ({ url }) => {
-    const res = await runValidateSchema(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent as unknown as Record<string, unknown>,
-    };
+    try {
+      const res = await runValidateSchema(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 
 server.registerTool(
   "check_assets",
   {
-    title: "Check Images & Scripts",
+    title: "Check Assets & Performance",
     description:
-      "Inspecteert <img>-tags (alt, width/height, formaat, bestandsgrootte >150 KB) en externe scripts via max 25 HEAD-requests.",
+      "Inspect images and scripts on a page for broken URLs, large payloads (>150 KB images, >250 KB JS), legacy formats, missing alt/dimensions, and render-blocking <head> scripts.",
     inputSchema: {
-      url: z.string().describe("De URL waarvan afbeeldingen en scripts gecontroleerd worden."),
+      url: z
+        .string()
+        .describe("Target URL (e.g. http://localhost:3000 or https://example.com)."),
     },
+    annotations: TOOL_ANNOTATIONS,
     _meta: {
-      ui: { resourceUri: APP_URI, visibility: ["model", "app"] },
+      ui: {
+        resourceUri: APP_URI,
+      },
     },
   },
   async ({ url }) => {
-    const res = await runCheckAssets(url);
-    return {
-      content: [{ type: "text", text: res.text }],
-      structuredContent: res.structuredContent as unknown as Record<string, unknown>,
-    };
+    try {
+      const res = await runCheckAssets(url);
+      return {
+        content: [{ type: "text", text: res.text }],
+        structuredContent: res.structuredContent as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
   }
 );
 
@@ -158,6 +217,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Crawl Lens MCP server error:", err);
+  console.error("Crawl Lens server error:", err);
   process.exit(1);
 });

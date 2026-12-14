@@ -104,7 +104,9 @@ export function evaluateRobots(
       if (ua !== "*" && targetAgent.includes(ua)) {
         if (!matchedAgent || ua.length > matchedAgent.length) {
           matchedAgent = ua;
-          rules = group.rules;
+          rules = [...group.rules];
+        } else if (ua === matchedAgent) {
+          rules.push(...group.rules);
         }
       }
     }
@@ -129,7 +131,7 @@ export function evaluateRobots(
   let bestScore = -1;
 
   for (const rule of rules) {
-    if (rule.type === "disallow" && rule.pattern === "") {
+    if (rule.pattern === "") {
       continue;
     }
     const re = patternToRegex(rule.pattern);

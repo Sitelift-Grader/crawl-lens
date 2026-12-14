@@ -1,15 +1,32 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "crawl-lens",
-  "displayName": "Crawl Lens",
-  "version": "0.1.0",
-  "description": "Local SEO, GEO (AI-crawler), structured data, and asset auditor for localhost and live URLs in under 3 seconds — zero accounts, zero API keys, zero headless browser.",
-  "author": "Sitelift-Grader",
-  "homepage": "https://github.com/Sitelift-Grader/crawl-lens",
-  "repository": "https://github.com/Sitelift-Grader/crawl-lens",
+  "displayName": "Crawl Lens — SEO, AI-Bot & Schema Inspector",
+  "version": "0.2.0",
+  "description": "Pre-deploy SEO, GEO, AI-crawler, JSON-LD, and SSR guardrail for localhost and live sites. Catch broken SSR, noindex leaks, blocked GPTBot/ClaudeBot/PerplexityBot, missing /llms.txt, and invalid Schema.org in <3s — zero API keys, zero Chromium.",
+  "author": {
+    "name": "Sitelift-Grader",
+    "url": "https://github.com/Sitelift-Grader/crawl-lens"
+  },
+  "license": "MIT",
+  "keywords": [
+    "seo",
+    "geo",
+    "ai-crawlers",
+    "llms-txt",
+    "json-ld",
+    "structured-data",
+    "ssr",
+    "localhost",
+    "mcp",
+    "audit"
+  ],
+  "category": "Developer Tools",
   "logo": "assets/logo.svg",
+  "skills": "skills/",
   "suggestedPrompts": [
-    "Audit http://localhost:3000 for SEO, AI crawlers, JSON-LD, and asset issues",
-    "Check which AI bots can crawl https://example.com and whether /llms.txt exists",
-    "Validate JSON-LD structured data and SSR output on my landing page"
+    "Audit http://localhost:3000 with Crawl Lens for SEO, SSR, AI bots, and JSON-LD",
+    "Check if GPTBot, ClaudeBot, and PerplexityBot can crawl my site and validate /llms.txt",
+    "Validate JSON-LD structured data and check for oversized or render-blocking assets"
   ]
 }

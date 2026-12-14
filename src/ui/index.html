@@ -1,38 +1,109 @@
 <!doctype html>
-<html lang="nl">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Crawl Lens</title>
-  <link rel="stylesheet" href="./styles.css">
-</head>
-<body>
-  <div id="app" class="shell">
-    <header class="topbar">
-      <div class="url-bar">
-        <input id="url-input" type="text" placeholder="http://localhost:3000 of https://rijcoach.com" autocomplete="off">
-        <button id="scan-btn" type="button">Scan</button>
-      </div>
-      <div class="meta-pills">
-        <span id="status-pill" class="pill pill-neutral">HTTP -</span>
-        <span id="ttfb-pill" class="pill pill-neutral">- ms</span>
-      </div>
-      <div class="traffic">
-        <span id="count-critical" class="badge badge-critical">0 kritiek</span>
-        <span id="count-warning" class="badge badge-warning">0 waarschuwing</span>
-        <span id="count-pass" class="badge badge-pass">0 ok</span>
-      </div>
-    </header>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Crawl Lens</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="url-row">
+          <input
+            id="url-input"
+            type="url"
+            placeholder="https://example.com or http://localhost:3000"
+            aria-label="Target URL"
+            autocomplete="url"
+          />
+          <button id="scan-btn" type="button" class="btn-primary">Scan</button>
+          <span id="overall-score" class="score-pill score-muted" hidden>--/100</span>
+          <button
+            id="lang-toggle"
+            type="button"
+            class="btn-lang"
+            aria-label="Toggle language (EN/NL)"
+          >
+            EN
+          </button>
+        </div>
 
-    <nav class="tabs" role="tablist">
-      <button class="tab active" type="button" data-tab="overview" role="tab">Overzicht</button>
-      <button class="tab" type="button" data-tab="ai-bots" role="tab">AI-bots</button>
-      <button class="tab" type="button" data-tab="schema" role="tab">Schema</button>
-      <button class="tab" type="button" data-tab="assets" role="tab">Assets</button>
-    </nav>
+        <nav class="tabs" role="tablist" aria-label="Audit Categories">
+          <button
+            class="tab active"
+            data-tab="overview"
+            role="tab"
+            aria-selected="true"
+            type="button"
+          >
+            <span class="tab-label">Overview</span>
+            <span class="tab-score" data-tab-score="overview" hidden>--</span>
+          </button>
+          <button
+            class="tab"
+            data-tab="ai-bots"
+            role="tab"
+            aria-selected="false"
+            type="button"
+          >
+            <span class="tab-label">AI Bots</span>
+            <span class="tab-score" data-tab-score="ai-bots" hidden>--</span>
+          </button>
+          <button
+            class="tab"
+            data-tab="schema"
+            role="tab"
+            aria-selected="false"
+            type="button"
+          >
+            <span class="tab-label">Schema</span>
+            <span class="tab-score" data-tab-score="schema" hidden>--</span>
+          </button>
+          <button
+            class="tab"
+            data-tab="assets"
+            role="tab"
+            aria-selected="false"
+            type="button"
+          >
+            <span class="tab-label">Assets</span>
+            <span class="tab-score" data-tab-score="assets" hidden>--</span>
+          </button>
+        </nav>
+      </header>
 
-    <main id="content" class="content"></main>
-  </div>
-  <script type="module" src="./app.ts"></script>
-</body>
+      <section id="summary-bar" class="summary-bar" hidden>
+        <div class="badges">
+          <span id="badge-critical" class="badge badge-critical">0 critical</span>
+          <span id="badge-warning" class="badge badge-warning">0 warning</span>
+          <span id="badge-pass" class="badge badge-pass">0 passed</span>
+        </div>
+        <span id="verdict-text" class="verdict-text"></span>
+      </section>
+
+      <main id="content" class="content">
+        <div class="empty-state">
+          <p class="empty-title">Crawl Lens is ready</p>
+          <p class="empty-sub">
+            Enter a URL (e.g. <code>http://localhost:3000</code>) and click <strong>Scan</strong>
+            to audit SEO/SSR, AI Bots/GEO, Schema, and Assets in parallel.
+          </p>
+          <div class="quick-urls">
+            <button type="button" class="chip" data-url="http://localhost:3000">
+              localhost:3000
+            </button>
+            <button type="button" class="chip" data-url="http://localhost:5173">
+              localhost:5173
+            </button>
+            <button type="button" class="chip" data-url="https://example.com">
+              example.com
+            </button>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <script type="module" src="./app.ts"></script>
+  </body>
 </html>
