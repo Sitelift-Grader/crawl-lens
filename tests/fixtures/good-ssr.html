@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <title>Crawl Lens Demo — Snelle SSR Website</title>
+  <meta name="description" content="Een volledig server-side gerenderde pagina met geldige metadata, structured data en geoptimaliseerde WebP-afbeeldingen.">
+  <link rel="canonical" href="http://127.0.0.1/good">
+  <meta property="og:title" content="Crawl Lens Demo">
+  <meta property="og:description" content="Snelle SSR Website">
+  <meta property="og:image" content="/hero.webp">
+  <meta property="og:url" content="http://127.0.0.1/good">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Organization",
+    "name": "Crawl Lens",
+    "url": "https://example.com",
+    "logo": "https://example.com/logo.webp",
+    "sameAs": ["https://github.com/crawl-lens"]
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "Hoe snel werkt Crawl Lens?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Binnen 3 seconden zonder headless browser."
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <main>
+    <h1>Technische SEO en AI-crawler audit</h1>
+    <p>
+      Deze pagina bevat ruim voldoende server-side gerenderde tekst zodat zoekmachines en AI-crawlers
+      zoals GPTBot, ClaudeBot en PerplexityBot de volledige inhoud direct kunnen indexeren zonder
+      JavaScript uit te voeren. We testen hiermee of onze deterministische parser meer dan honderd
+      zichtbare woorden herkent en geen valse SPA-waarschuwing geeft.
+    </p>
+    <p>
+      Daarnaast controleren we of afbeeldingen keurig een alt-attribuut, expliciete breedte en hoogte
+      hebben en in een modern WebP-formaat worden aangeboden onder de limiet van honderdvijftig kilobyte.
+      Zo blijft de Largest Contentful Paint laag en de Cumulative Layout Shift nul.
+      Extra woorden om ruim boven de grens van honderd woorden te komen: een twee drie vier vijf zes
+      zeven acht negen tien elf twaalf dertien veertien vijftien zestien zeventien achttien negentien twintig
+      eenentwintig tweeentwintig drieentwintig vierentwintig vijfentwintig zesentwintig zevenentwintig.
+    </p>
+    <img src="/hero.webp" alt="Crawl Lens dashboard" width="800" height="450">
+  </main>
+</body>
+</html>
