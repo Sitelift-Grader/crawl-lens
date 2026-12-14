@@ -3,7 +3,9 @@
   "displayName": "Crawl Lens",
   "version": "0.1.0",
   "description": "Local SEO, GEO (AI-crawler), structured data, and asset auditor for localhost and live URLs in under 3 seconds — zero accounts, zero API keys, zero headless browser.",
-  "author": "Crawl Lens",
+  "author": "Sitelift-Grader",
+  "homepage": "https://github.com/Sitelift-Grader/crawl-lens",
+  "repository": "https://github.com/Sitelift-Grader/crawl-lens",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Audit http://localhost:3000 for SEO, AI crawlers, JSON-LD, and asset issues",

@@ -42,7 +42,7 @@ export interface FetchTraceOptions {
 }
 
 const DEFAULT_UA =
-  "CrawlLens/0.1 (+https://github.com/crawl-lens/crawl-lens)";
+  "CrawlLens/0.1 (+https://github.com/Sitelift-Grader/crawl-lens)";
 
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();

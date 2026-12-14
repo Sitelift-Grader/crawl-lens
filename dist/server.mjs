@@ -67749,7 +67749,7 @@ var undici = __toESM(require_undici(), 1);
 var import_whatwg_mimetype = __toESM(require_mime_type(), 1);
 
 // src/server/lib/http.ts
-var DEFAULT_UA = "CrawlLens/0.1 (+https://github.com/crawl-lens/crawl-lens)";
+var DEFAULT_UA = "CrawlLens/0.1 (+https://github.com/Sitelift-Grader/crawl-lens)";
 function normalizeUrl(input) {
   const trimmed = input.trim();
   if (!trimmed) {
