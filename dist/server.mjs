@@ -69959,7 +69959,14 @@ server.registerTool(
     annotations: TOOL_ANNOTATIONS,
     _meta: {
       ui: {
-        resourceUri: APP_URI
+        resourceUri: APP_URI,
+        visibility: ["model", "app"]
+      },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Crawl Lens" },
+          { type: "global", title: "Crawl Lens" }
+        ]
       }
     }
   },
@@ -69986,7 +69993,8 @@ server.registerTool(
     annotations: TOOL_ANNOTATIONS,
     _meta: {
       ui: {
-        resourceUri: APP_URI
+        resourceUri: APP_URI,
+        visibility: ["model", "app"]
       }
     }
   },
@@ -70013,7 +70021,8 @@ server.registerTool(
     annotations: TOOL_ANNOTATIONS,
     _meta: {
       ui: {
-        resourceUri: APP_URI
+        resourceUri: APP_URI,
+        visibility: ["model", "app"]
       }
     }
   },
@@ -70040,7 +70049,8 @@ server.registerTool(
     annotations: TOOL_ANNOTATIONS,
     _meta: {
       ui: {
-        resourceUri: APP_URI
+        resourceUri: APP_URI,
+        visibility: ["model", "app"]
       }
     }
   },
